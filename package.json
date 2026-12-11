@@ -5,9 +5,9 @@
   "homepage": "https://cozy.marketmaking.tech/",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/akoziy98/cozy-trading-agent-.git"
+    "url": "git+https://github.com/akoziy98/cozy-trading-agent.git"
   },
-  "bugs": "https://github.com/akoziy98/cozy-trading-agent-/issues",
+  "bugs": "https://github.com/akoziy98/cozy-trading-agent/issues",
   "license": "MIT",
   "private": true,
   "engines": {

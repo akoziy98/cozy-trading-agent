@@ -9,7 +9,7 @@
 Склонируйте этот репозиторий и выполните команды в его корне. Нужен Node.js 24 или новее.
 
 ```sh
-git clone https://github.com/akoziy98/cozy-trading-agent-.git cozy-trading-agent
+git clone https://github.com/akoziy98/cozy-trading-agent.git
 cd cozy-trading-agent
 npm ci
 checkout="$(pwd -P)"
