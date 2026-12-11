@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 const root = fileURLToPath(new URL('../', import.meta.url));
 export const defaultBundlePath = join(root, '.cozy', 'pine-engine.cjs');
 const defaultEngineSource = resolve(root, '..', 'frontend-app', 'pine-runtime');
-const pinetsDigest = '84ed9eb5456a2715f476ec6a9f41cd7b843d6b79c7d3475ccf7eb987bee8eef9';
+const pinetsDigest = 'd107be8a4132c454edf15c90335c770ad2605444635d734e9ca6324ce502df51';
 
 /** Local development build. Neither this artifact nor frontend sources are published by this command. */
 export async function buildPineEngine({ sourceDir = process.env.COZY_PINE_ENGINE_SOURCE || defaultEngineSource,
