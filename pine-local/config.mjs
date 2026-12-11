@@ -11,6 +11,8 @@ const savedIndicatorId = z.string().min(1).max(200)
   .refine((id) => id.isWellFormed() && id !== '.' && id !== '..' && !/[\\/\x00-\x1f\x7f]/u.test(id));
 const localPath = z.string().min(1).max(4000).regex(/^[^\x00-\x1f]+$/u);
 const legend = z.array(z.strictObject({ value: z.number(), label })).max(8).optional();
+// Matches the terminal worker's override limit. The v1 file format is unchanged.
+const MAX_PINE_INPUTS = 100;
 export const screenerKey = (name) => name?.trim().toLowerCase() ?? null;
 
 export const requestSchema = z.strictObject({
@@ -22,8 +24,8 @@ export const requestSchema = z.strictObject({
 const definitionSchema = z.strictObject({
   id, name: label, plotId: label, timeframe: z.enum(Object.keys(intervals)), sourceFile: localPath,
   revision: z.number().int().min(1).default(1),
-  inputs: z.record(z.string().regex(/^in_\d{1,3}$/u), z.union([z.number(), z.boolean(), z.string().max(100)])).default({})
-    .refine((inputs) => Object.keys(inputs).length <= 16),
+  inputs: z.record(z.string().regex(/^in_\d{1,3}$/u), z.union([z.number(), z.boolean(), z.string().max(4096)])).default({})
+    .refine((inputs) => Object.keys(inputs).length <= MAX_PINE_INPUTS, `At most ${MAX_PINE_INPUTS} Pine input overrides are allowed`),
   legend,
 });
 const workspaceDefinitionSchema = z.strictObject({ id, workspaceId: z.uuid(), indicatorId: savedIndicatorId, plotId: savedPlotId, legend });

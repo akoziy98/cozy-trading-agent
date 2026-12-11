@@ -257,3 +257,47 @@ test('loopback transport needs its own credential, publishes a private endpoint 
   await server.close();
   await assert.rejects(readFile(endpointFile), { code: 'ENOENT' });
 });
+
+test('auxiliary history and freshness are rechecked with an unchanged primary candle', async (t) => {
+  const { config } = await fixture(t);
+  const primary = transport();
+  const baseSnapshot = primary.candleSource.snapshot;
+  let revision = 1;
+  let connected = true;
+  let wrongSymbol = false;
+  let sourceFailed = false;
+  let expireDuringCalculation = false;
+  primary.candleSource.snapshot = async ({ symbol, timeframe }) => {
+    if (timeframe === '5m') return baseSnapshot({ symbol, timeframe });
+    if (sourceFailed) throw new Error('the closed public source failed');
+    const snapshot = await baseSnapshot({ symbol: wrongSymbol ? 'OTHERUSDT' : symbol, timeframe });
+    const bar = snapshot.candles[0];
+    const auxOpen = Math.floor(now / 900_000) * 900_000;
+    return {
+      ...snapshot, revision, liveConnected: connected, liveCurrent: connected,
+      candles: [{ ...bar, openTime: auxOpen, closeTime: auxOpen + 900_000, close: revision }],
+    };
+  };
+  primary.candleSource.isSnapshotCurrent = (snapshot) => snapshot.key.timeframe === '5m' || snapshot.revision === revision;
+  primary.engine.evaluate = async ({ snapshot }, { resolveSeries }) => {
+    const secondary = await resolveSeries({ series: { ...snapshot.key, timeframe: '15m' }, limit: 2 }, new AbortController().signal).catch(() => undefined);
+    if (expireDuringCalculation) revision++;
+    return { status: 'ready', asOf: snapshot.candles[0].eventTime,
+      plots: [{ meta: { id: 'regime' }, points: [{ time: snapshot.candles[0].openTime, value: secondary?.candles[0].close ?? 999 }] }] };
+  };
+  const service = createPineService({ config, ...primary, now: () => now });
+  assert.equal(cell(await service.read(request())).value, 1);
+  revision++;
+  assert.equal(cell(await service.read(request())).value, 2);
+  connected = false;
+  assert.deepEqual(cell(await service.read(request())), { status: 'waiting-data' });
+  connected = true;
+  wrongSymbol = true;
+  assert.notEqual(cell(await service.read(request())).status, 'ready');
+  wrongSymbol = false;
+  sourceFailed = true;
+  assert.deepEqual(cell(await service.read(request())), { status: 'unavailable' });
+  sourceFailed = false;
+  expireDuringCalculation = true;
+  assert.deepEqual(cell(await service.read(request())), { status: 'stale' });
+});
