@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { intervals, requestSchema, resolveWorkspaceIndicator, screenerKey } from './config.mjs';
+import { cleanSeriesSnapshot, sameSeries, validSeriesQuery } from './engine-series.mjs';
 
 const MAX_CACHE = 256;
 const MAX_CONCURRENT_ROWS = 4;
@@ -13,6 +14,7 @@ export function createPineService({ config, candleSource, engine, workspaceCatal
   const cache = new Map();
   const activeReads = new Map();
   const resolved = new WeakMap();
+  const usesAuxiliary = new WeakSet();
 
   function resolve(binding) {
     if (!binding.workspace) return binding;
@@ -38,17 +40,62 @@ export function createPineService({ config, candleSource, engine, workspaceCatal
     const key = { workspaceId: 'local-pine', consumerId: 'local-pine', context: 'screener', indicatorId: executionId,
       revision: definition.revision, generation: 1, series };
     const cacheKey = JSON.stringify([executionId, series, hash]);
-    const existing = cache.get(cacheKey);
+    const existing = usesAuxiliary.has(indicator) ? undefined : cache.get(cacheKey);
     cache.delete(cacheKey);
     if (existing) {
       cache.set(cacheKey, existing);
       return existing.promise;
     }
-    const entry = { promise: Promise.resolve().then(() => engine.evaluate({ key, definition, snapshot })) };
-    cache.set(cacheKey, entry);
-    if (cache.size > MAX_CACHE) cache.delete(cache.keys().next().value);
+    const dependencies = [];
+    let auxiliaryStatus;
+    let pendingAuxiliary = 0;
+    const unavailable = (status) => {
+      auxiliaryStatus ??= status;
+      throw new Error('Auxiliary candle data is unavailable.');
+    };
+    const resolveSeries = async (query, signal) => {
+      usesAuxiliary.add(indicator);
+      pendingAuxiliary++;
+      try {
+        if (!validSeriesQuery(series, query) || !Object.hasOwn(intervals, query.series.timeframe)) {
+          return unavailable('error');
+        }
+        signal?.throwIfAborted();
+        const { symbol, timeframe } = query.series;
+        const auxiliary = await candleSource.snapshot({ symbol, timeframe }, { signal });
+        signal?.throwIfAborted();
+        if (!sameSeries(auxiliary?.key, query.series)) return unavailable('error');
+        if (!auxiliary.liveConnected || !auxiliary.candles?.length) return unavailable('waiting-data');
+        if (!auxiliary.historyComplete) return unavailable('insufficient-history');
+        if (!snapshotCurrent(auxiliary, now())) return unavailable('stale');
+        const candles = auxiliary.candles.filter(({ openTime }) =>
+          (query.from === undefined || openTime >= query.from) &&
+          (query.to === undefined || openTime < query.to)).slice(-query.limit);
+        const safe = cleanSeriesSnapshot({ ...auxiliary, candles }, query);
+        if (!safe) return unavailable('error');
+        dependencies.push(auxiliary);
+        return safe;
+      } catch {
+        return unavailable('unavailable');
+      } finally { pendingAuxiliary--; }
+    };
+
+    const entry = { promise: Promise.resolve().then(async () => {
+      try {
+        const result = await engine.evaluate({ key, definition, snapshot }, { resolveSeries });
+        return { result, dependencies, auxiliaryStatus: auxiliaryStatus ?? (pendingAuxiliary > 0 ? 'unavailable' : undefined) };
+      } catch {
+        return { dependencies, auxiliaryStatus: auxiliaryStatus ?? 'unavailable' };
+      }
+    }) };
+    if (!usesAuxiliary.has(indicator)) {
+      cache.set(cacheKey, entry);
+      if (cache.size > MAX_CACHE) cache.delete(cache.keys().next().value);
+    }
     const discard = () => { if (cache.get(cacheKey) === entry) cache.delete(cacheKey); };
-    void entry.promise.then((value) => { if (!value || value.status === 'error') discard(); }, discard);
+    void entry.promise.then(({ result }) => {
+      if (usesAuxiliary.has(indicator) || !result || result.status === 'error') discard();
+    }, discard);
     return entry.promise;
   }
 
@@ -56,6 +103,12 @@ export function createPineService({ config, candleSource, engine, workspaceCatal
     return Number.isSafeInteger(candle.eventTime) && candle.eventTime >= candle.openTime &&
       candle.eventTime <= clock + MAX_CLOCK_AHEAD_MS && clock - candle.eventTime <= config.maxAgeMs &&
       candle.openTime === Math.floor(clock / intervals[timeframe]) * intervals[timeframe];
+  }
+
+  function snapshotCurrent(snapshot, clock) {
+    return snapshot?.liveConnected && snapshot.liveCurrent && snapshot.historyComplete &&
+      snapshot.candles?.length > 0 && current(snapshot.candles.at(-1), snapshot.key.timeframe, clock) &&
+      (!candleSource.isSnapshotCurrent || candleSource.isSnapshotCurrent(snapshot));
   }
 
   async function cell(indicator, original, symbol) {
@@ -68,7 +121,9 @@ export function createPineService({ config, candleSource, engine, workspaceCatal
     if (key?.symbol !== symbol || key?.timeframe !== timeframe || !original.liveCurrent ||
         (candleSource.isSnapshotCurrent && !candleSource.isSnapshotCurrent(original)) ||
         !current(candle, timeframe, now())) return { status: 'stale' };
-    const result = await evaluate(indicator, { key, candles, historyComplete: true });
+    const { result, dependencies, auxiliaryStatus } = await evaluate(indicator, { key, candles, historyComplete: true });
+    if (auxiliaryStatus) return { status: auxiliaryStatus };
+    if (dependencies.some((snapshot) => !snapshotCurrent(snapshot, now()))) return { status: 'stale' };
     if (result?.status !== 'ready') return { status: engineStatuses.has(result?.status) ? result.status : 'error' };
     if (result.asOf !== candle.eventTime || !current(candle, timeframe, now())) return { status: 'stale' };
     const plots = new Map();
@@ -80,7 +135,7 @@ export function createPineService({ config, candleSource, engine, workspaceCatal
         : { status: 'insufficient-history' };
       plots.set(id, { title, reading });
     }
-    return { status: 'insufficient-history', plots };
+    return { status: 'insufficient-history', plots, dependencies };
   }
 
   function plan(input) {
@@ -179,7 +234,8 @@ export function createPineService({ config, candleSource, engine, workspaceCatal
           const value = entry?.value.plots?.get(plotId)?.reading ?? { status: entry?.value.status ?? 'waiting-data' };
           const expired = value.status === 'ready' &&
             (!current({ openTime: value.candleOpenTimeMs, eventTime: value.asOfMs }, timeframe, clock) ||
-              (candleSource.isSnapshotCurrent && !candleSource.isSnapshotCurrent(snapshot)));
+              (candleSource.isSnapshotCurrent && !candleSource.isSnapshotCurrent(snapshot)) ||
+              entry.value.dependencies?.some((auxiliary) => !snapshotCurrent(auxiliary, clock)));
           return [id, expired ? { status: 'stale' } : value];
         })) })) : [],
         complete: selectionComplete && columns.every(({ status }) => status !== 'stale') &&

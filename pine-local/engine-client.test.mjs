@@ -154,3 +154,108 @@ test('the real local worker is equivalent to the frontend Pine engine for F7, in
       } } finally { await processEngine.close(); }
     });
   });
+
+test('auxiliary IPC supplies only the active job and a second evaluation reads revised data', async () => {
+  await fixture(async (folder) => {
+    const bundlePath = join(folder, 'mtf.cjs');
+    await writeFile(bundlePath, fakeBundle.replace(
+      'start(key, definition, snapshot) {',
+      `async start(key, definition, snapshot, resolveSeries) {
+        const result = await resolveSeries({ series: { ...key.series, timeframe: '15m' }, limit: 2 });
+        this.result(key, [{ ...snapshot.candles.at(-1), close: result.candles.at(-1).close }]);
+        return;`,
+    ));
+    const client = createPineEngine({ bundlePath });
+    const read = evaluation([candle(0, 10)]);
+    try {
+      let value = 42;
+      const resolveSeries = async ({ series: requested, limit }, signal) => {
+        assert.deepEqual(requested, { ...series, timeframe: '15m' });
+        assert.equal(limit, 2);
+        assert.equal(signal.aborted, false);
+        return { key: requested, candles: [candle(0, value)], historyComplete: true };
+      };
+      const last = (r) => r.plots[0].points[0].value;
+      assert.equal(last(await client.evaluate(read, { resolveSeries })), 42);
+      value = 71;
+      assert.equal(last(await client.evaluate(read, { resolveSeries })), 71);
+      await assert.rejects(client.evaluate(read, {
+        resolveSeries: async (query, signal) => {
+          const snapshot = await resolveSeries(query, signal);
+          return { ...snapshot, key: { ...snapshot.key, symbol: 'OTHERUSDT' } };
+        },
+      }), { code: 'PINE_ENGINE_RUNTIME' });
+
+      const controller = new AbortController();
+      let observedAbort;
+      const entered = Promise.withResolvers();
+      const blocked = client.evaluate(read, {
+        signal: controller.signal,
+        resolveSeries(_query, signal) {
+          observedAbort = signal;
+          entered.resolve();
+          return new Promise(() => {});
+        },
+      });
+      await entered.promise;
+      controller.abort();
+      await assert.rejects(blocked, { name: 'AbortError' });
+      assert.equal(observedAbort.aborted, true);
+      assert.equal(last(await client.evaluate(read, { resolveSeries })), 71);
+    } finally { await client.close(); }
+  });
+});
+
+test('the real local worker resolves matching multi-timeframe values again when only auxiliary data changes',
+  { skip: process.env.COZY_PINE_TEST_ENGINE !== '1', timeout: 20_000 }, async () => {
+    await fixture(async (folder) => {
+      const bundlePath = join(folder, 'mtf.cjs');
+      await buildPineEngine({ bundlePath });
+      const { PineSessionEngine } = createRequire(import.meta.url)(bundlePath);
+      const direct = new PineSessionEngine();
+      const workerEngine = createPineEngine({ bundlePath });
+      const base = Date.UTC(2020, 0, 1);
+      const bar = (i, price, duration) => ({
+        ...candle(0, price, 0, true), openTime: base+i*duration,
+        closeTime: base+(i+1)*duration, eventTime: base+(i+1)*duration,
+      });
+      const input = evaluation([-3, -2, -1, 0].map((i) => bar(i, 100+i, 300_000)), [
+        '//@version=6',
+        'indicator("Shared MTF fixture")',
+        'plot(request.security(syminfo.tickerid, "15", close, lookahead=barmerge.lookahead_on), "Sample")',
+      ].join('\n'));
+      let currentAux = 70;
+      let reads = 0;
+      const resolveSeries = async ({ series: requested, from, to, limit }) => {
+        if (requested.timeframe === '5m') {
+          return { ...input.snapshot, candles: input.snapshot.candles.filter(({ openTime }) =>
+            (from === undefined || openTime >= from) && (to === undefined || openTime < to)).slice(-limit) };
+        }
+        assert.deepEqual(requested, { ...series, timeframe: '15m' });
+        reads++;
+        const candles = [bar(-1, 30, 900_000), bar(0, currentAux, 900_000)].filter(({ openTime }) =>
+          (from === undefined || openTime >= from) && (to === undefined || openTime < to)).slice(-limit);
+        return { key: requested, candles, historyComplete: true };
+      };
+      const plots = (result) => {
+        assert.equal(result.status, 'ready', result.error);
+        return result.plots.find((p) => p.meta.id === 'Sample').points;
+      };
+      const awaitDirect = () => new Promise((resolve) => {
+        const remove = direct.onResult((result) => {
+          if (result.status !== 'calculating') { remove(); resolve(result); }
+        });
+        void direct.start(input.key, input.definition, input.snapshot, resolveSeries);
+      });
+      try {
+        const first = await workerEngine.evaluate(input, { resolveSeries });
+        assert.equal(plots(first).at(-1).value, 70);
+        assert.deepEqual(plots(first), plots(await awaitDirect()));
+        currentAux = 75;
+        const second = await workerEngine.evaluate(input, { resolveSeries });
+        assert.equal(plots(second).at(-1).value, 75);
+        assert.deepEqual(plots(second), plots(await awaitDirect()));
+        assert.ok(reads >= 4);
+      } finally { direct.dispose(); await workerEngine.close(); }
+    });
+  });
