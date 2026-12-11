@@ -1,0 +1,20 @@
+{
+  "schemaVersion": 1,
+  "engineBundle": "pine-engine.cjs",
+  "endpointFile": "pine-endpoint.json",
+  "indicators": [
+    {
+      "id": "f7_5m",
+      "workspaceId": "00000000-0000-4000-8000-000000000003",
+      "indicatorId": "00000000-0000-4000-8000-000000000004",
+      "plotId": "F7",
+      "legend": [{ "value": -1, "label": "DOWN" }, { "value": 0, "label": "RANGE" }, { "value": 1, "label": "UP" }]
+    }
+  ],
+  "agents": [
+    {
+      "id": "00000000-0000-4000-8000-000000000001",
+      "screeners": [{ "name": "Имя вашей выборки Cozy", "indicators": ["f7_5m"] }]
+    }
+  ]
+}

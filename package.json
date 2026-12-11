@@ -1,0 +1,27 @@
+{
+  "name": "cozy-trading-agent",
+  "version": "0.1.0",
+  "description": "Local agent runtime, MCP servers, broker adapters, and skills for the Cozy trading platform.",
+  "homepage": "https://cozy.marketmaking.tech/",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/akoziy98/cozy-trading-agent-.git"
+  },
+  "bugs": "https://github.com/akoziy98/cozy-trading-agent-/issues",
+  "private": true,
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "start": "node agent-runtime/run.mjs",
+    "observe": "node agent-runtime/run-session-observer.mjs",
+    "mcp": "node agent-runtime/run-mcp.mjs",
+    "pine:build": "node pine-local/engine-build.mjs",
+    "pine:start": "node pine-local/run.mjs",
+    "test": "node --test && node --test broker/bybit/integration-smoke.mjs"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "1.32.2",
+    "zod": "4.6.7"
+  }
+}

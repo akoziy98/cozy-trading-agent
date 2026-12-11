@@ -1,0 +1,33 @@
+{
+  "schemaVersion": 1,
+  "origin": "https://cozy.marketmaking.tech",
+  "engineBundle": "pine-engine.cjs",
+  "endpointFile": "pine-endpoint.json",
+  "maxSymbolsPerRead": 40,
+  "indicators": [
+    {
+      "id": "f7_5m",
+      "name": "F7 · 5 мин",
+      "sourceFile": "F7.pine",
+      "timeframe": "5m",
+      "plotId": "F7",
+      "inputs": {},
+      "legend": [{ "value": -1, "label": "DOWN" }, { "value": 0, "label": "RANGE" }, { "value": 1, "label": "UP" }]
+    },
+    {
+      "id": "f7_1h",
+      "name": "F7 · 1 час",
+      "sourceFile": "F7.pine",
+      "timeframe": "1h",
+      "plotId": "F7",
+      "inputs": {},
+      "legend": [{ "value": -1, "label": "DOWN" }, { "value": 0, "label": "RANGE" }, { "value": 1, "label": "UP" }]
+    }
+  ],
+  "agents": [
+    {
+      "id": "00000000-0000-4000-8000-000000000001",
+      "screeners": [{ "name": "Имя вашей выборки Cozy", "indicators": ["f7_5m", "f7_1h"] }]
+    }
+  ]
+}

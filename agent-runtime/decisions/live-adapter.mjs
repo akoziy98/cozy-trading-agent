@@ -1,0 +1,366 @@
+import { createCodexDecisionTransport } from '../codex-session-observer.mjs';
+import { attachLocalPine, collectLocalPine, isCurrentPineCandle } from '../local-pine-observation.mjs';
+import { uuid } from '../state.mjs';
+import { countertrendExit } from './countertrend-exit.mjs';
+import { cozyMarketTools, createCozyMarketTools } from './cozy-market-tools.mjs';
+import { countertrendDecisionInstructions, createDecisionCore, decisionInstructions, decisionOutputSchema, marketDecisionInstructions, readEntryPriceDeviation, recheckDecisionFreshness, rejectEntryRecheck, validateDecision } from './decision-core.mjs';
+import { compactPreparedDecision, matchesStrategyPreparation, maxPreparedInputBytes, readCountertrendPolicy, readReversalEntryCriteria } from './strategy-preparation.mjs';
+
+const liveInstructions = [
+  'entriesAllowed is a verified boolean from the runtime. Never recommend open when entriesAllowed is false.',
+  'An entry pause is not permission to close a position you do not own. Use only a position and side present in the supplied positions.',
+  'When pine is supplied, use only its ready values for the same screener and symbol. An entry requires complete selected indicator settings and ready values for every selected output for that symbol.',
+  'Use each Pine screener’s columns, or pine.columns when the screener shares the strategy-wide column catalog.',
+  'Apply the strategy criteria to those values. Keep requiredMetrics limited to the screener market metrics. Use only the current turn’s Pine values.',
+].join(' ');
+
+const maxModelInputBytes = 512 * 1024;
+const maxPineValueAgeMs = 90_000;
+const maxExitAccountAgeMs = 5_000;
+const symbolPattern = /^[A-Z0-9]{1,32}USDT$/u;
+const indicatorRefs = (config) => Array.isArray(config?.customIndicators) ? config.customIndicators : [];
+const sameScope = (left, right) => left?.symbol === right?.symbol && left?.positionIdx === right?.positionIdx;
+const decisionScope = (screener, symbol) => `${screener}\0${symbol}`;
+
+function defaultModel(options) {
+  const { COZY_CODEX_COMMAND: codexCommand, COZY_CODEX_MODEL: model, COZY_CODEX_EFFORT: effort } = process.env;
+  return createCodexDecisionTransport({ ...options, codexCommand, model, effort });
+}
+
+const freeze = (decision) => Object.freeze({ ...decision, requiredMetrics: Object.freeze([...decision.requiredMetrics]) });
+const wait = (reason) => freeze({ action: 'wait', symbol: null, screener: null, direction: null, setup: null, requiredMetrics: [], reason });
+const noEvidence = wait('Недостаточно подтверждённых данных');
+const skipped = wait('Торговое предложение сейчас не запрашивается');
+const invalid = wait('Ответ модели получен, но не прошёл проверку формата или рыночных условий.');
+const noResponse = wait('Не удалось получить ответ от модели.');
+const modelDisconnected = wait('Связь с Codex прервалась. Рантайм попробует подключиться в следующем цикле.');
+const modelRecovered = 'Связь с Codex восстановлена. ';
+const entryBlocked = wait('Риск-контроль не разрешил предложенный вход.');
+const reversalDisabled = wait('Вход на разворот не включён в подготовленных правилах стратегии.');
+const pineUnavailable = wait('Для входа нужны свежие значения всех выбранных кастомных индикаторов.');
+const preparationChanged = wait('Активная ревизия изменилась. Подготовьте новый план стратегии.');
+const preparationTooLarge = wait('Данные для модели превышают лимит 32 КиБ. Уточните метрики и историю в плане.');
+const preparationEvidenceMissing = wait('Модель сослалась на метрику, которую не получила для этого тикера в текущем цикле.');
+const entryDeviationUnavailable = wait('Скринер не подтвердил отклонение цены, необходимое для выбранной стороны входа.');
+const countertrendNoExit = wait('Условия выхода по позиции сейчас не подтверждены.');
+
+function readyExitAccount(account, environment, accountAsOfMs, nowMs) {
+  return account?.ready === true && account.environment === environment && Array.isArray(account.positions) &&
+    Number.isSafeInteger(accountAsOfMs) && accountAsOfMs > 0 && Number.isSafeInteger(nowMs) &&
+    nowMs >= accountAsOfMs && nowMs - accountAsOfMs <= maxExitAccountAgeMs;
+}
+
+const pct = new Intl.NumberFormat('ru-RU', { maximumFractionDigits: 4 });
+function exitExplanation(result, policy) {
+  if (result.kind === 'adverseMove') {
+    return `Стоп стратегии. После ${policy.stopAfterSeconds} с движение против позиции достигло ${pct.format(-result.movePct)}% при отклонении на входе ${pct.format(result.entryDeviationPct)}%.`;
+  }
+  if (result.kind === 'recovery') {
+    return `Тейк-профит стратегии. Цена прошла ${pct.format(result.movePct)}% в сторону позиции при цели восстановления ${pct.format(result.targetMovePct)}%.`;
+  }
+  return `Выход стратегии по времени. Позиция удерживается не менее ${policy.profitableAfterSeconds} с и показывает положительный PnL.`;
+}
+
+function readyPineRow(pine, screener, symbol) {
+  const scope = pine?.screeners?.find(({ name }) => name === screener);
+  if (!scope?.selectionComplete) return undefined;
+  const columns = scope.columns ?? pine.columns;
+  const row = scope.rows.find((row) => row.symbol === symbol);
+  if (!columns?.length || !row || row.indicators.length !== columns.length || row.indicators.some(({ status }) => status !== 'ready')) return undefined;
+  return { columns, row };
+}
+
+const modelFailures = new Map([
+  ['CODEX_SESSION_CLOSED', modelDisconnected],
+  ['CODEX_TIMEOUT', wait('Модель не ответила за отведённое время.')],
+  ['CODEX_INVALID_OUTPUT', wait('Не удалось прочитать ответ модели в ожидаемом формате.')],
+  ['CODEX_TURN_FAILED', wait('Модель не завершила ответ.')],
+  ['CODEX_BUSY', wait('Модель ещё обрабатывает предыдущую проверку.')],
+  ['CODEX_AUTH_REQUIRED', wait('Сессия Codex не авторизована.')],
+]);
+
+async function untilAbort(task, signal) {
+  if (signal.aborted) return undefined;
+  let notify;
+  const aborted = new Promise((resolve) => { notify = () => resolve(undefined); });
+  signal.addEventListener('abort', notify, { once: true });
+  try { return await Promise.race([task, aborted]); }
+  finally { signal.removeEventListener('abort', notify); }
+}
+
+/** Semantic proposals only. The caller, not the model or adapter, owns every trade gate and exchange operation. */
+export function createAdapter({ agentId } = {}, {
+  createModel = defaultModel, core = createDecisionCore(), now = Date.now, onUsage, onModelAttempt, readStrategyPine,
+  strategyPreparation, apiOrigin, marketFetch,
+} = {}) {
+  if (typeof agentId !== 'string' || !uuid.test(agentId) || typeof createModel !== 'function' || typeof core?.build !== 'function' ||
+      typeof now !== 'function' || (onUsage !== undefined && typeof onUsage !== 'function') ||
+      (onModelAttempt !== undefined && typeof onModelAttempt !== 'function') ||
+      (readStrategyPine !== undefined && typeof readStrategyPine !== 'function')) throw new TypeError('Invalid live decision adapter configuration');
+  const withMarketTools = apiOrigin !== undefined;
+  const countertrendPrepared = Boolean(strategyPreparation?.countertrendExit);
+  const baseInstructions = withMarketTools ? marketDecisionInstructions(countertrendPrepared)
+    : countertrendPrepared ? countertrendDecisionInstructions : decisionInstructions;
+  const shutdown = new AbortController();
+  const prepared = new WeakMap();
+  let latestRevision, pending, model, modelWithPine, modelChange, closing, lastCountertrendExit;
+  let modelConnectionLost = false;
+  let reportModelRecovery = false;
+
+  function build({ context, account, nowMs }) {
+    if (shutdown.signal.aborted || context?.agentId !== agentId || !Number.isSafeInteger(context?.revision) || context.revision < 1 ||
+        context.config?.mode !== 'trade' || (latestRevision !== undefined && context.revision < latestRevision)) return undefined;
+    if (context.revision !== latestRevision) {
+      latestRevision = context.revision;
+      pending?.abort.abort();
+      if (!indicatorRefs(context.config).length) readStrategyPine?.clear?.();
+    }
+    try { return core.build({ context, account, agentId, nowMs }); }
+    catch { return undefined; }
+  }
+
+  async function getModel(withPine, signal) {
+    const disconnected = modelConnectionLost || model?.disconnected === true;
+    if (model && modelWithPine === withPine && !disconnected) return model;
+    if (disconnected) reportModelRecovery = true;
+    const previous = model;
+    model = undefined;
+    modelConnectionLost = false;
+    modelChange = (async () => {
+      await previous?.close();
+      if (signal.aborted) return undefined;
+      const created = await createModel({ instructions: `${baseInstructions} ${liveInstructions}`, outputSchema: decisionOutputSchema,
+        ...(withMarketTools && { tools: cozyMarketTools }),
+        ...(onUsage && { onUsage }) });
+      if (!created || typeof created.decide !== 'function' || typeof created.close !== 'function') return undefined;
+      if (signal.aborted) {
+        await created.close();
+        return undefined;
+      }
+      model = created;
+      modelWithPine = withPine;
+      return created;
+    })();
+    try { return await modelChange; }
+    finally { modelChange = undefined; }
+  }
+
+  function pineStillCurrent({ columns, row, receipt }, at) {
+    const timeIsCurrent = row.indicators.every(({ asOfMs, candleOpenTimeMs }, index) =>
+      at >= asOfMs && at - asOfMs <= maxPineValueAgeMs && isCurrentPineCandle(columns[index].timeframe, candleOpenTimeMs, at));
+    if (!timeIsCurrent) return false;
+    if (typeof readStrategyPine?.isCurrent !== 'function') return true;
+    try { return readStrategyPine.isCurrent(receipt) === true; } catch { return false; }
+  }
+
+  function verifyProposal(decision, onRejection) {
+    const original = prepared.get(decision);
+    if (shutdown.signal.aborted) return rejectEntryRecheck(onRejection, 'cancelled');
+    if (!original) return rejectEntryRecheck(onRejection, 'unknownProposal');
+    if (original.revision !== latestRevision) return rejectEntryRecheck(onRejection, 'revisionChanged');
+    if (original.signal.aborted) return rejectEntryRecheck(onRejection, 'cancelled');
+    return original;
+  }
+
+  function planAccountExit({ context, account, accountAsOfMs, manualScopes, policy, signal, at }) {
+    if (!Array.isArray(manualScopes) || !readyExitAccount(account, context.config.environment, accountAsOfMs, at)) return;
+    const candidates = [];
+    for (const row of account.positions) {
+      if (row?.ownerAgentId !== agentId || !symbolPattern.test(row.symbol) || ![0, 1, 2].includes(row.positionIdx) ||
+          manualScopes.some((scope) => sameScope(scope, row)) || account.positions.filter((item) => sameScope(item, row)).length !== 1) continue;
+      const result = countertrendExit(row, accountAsOfMs, policy);
+      if (result) candidates.push({ row, result });
+    }
+    const adverse = candidates.filter(({ result }) => result.kind === 'adverseMove');
+    const eligible = adverse.length ? adverse : candidates;
+    if (!eligible.length) return;
+    const previous = eligible.findIndex(({ row }) => sameScope(row, lastCountertrendExit));
+    const { row, result } = eligible[(previous + 1) % eligible.length];
+    const { symbol, positionIdx, side: exposedSide } = row;
+    const proposal = freeze({ action: 'close', symbol, positionIdx, exposedSide,
+      direction: exposedSide === 'Buy' ? 'long' : 'short', setup: null, screener: null,
+      requiredMetrics: [], reason: exitExplanation(result, policy),
+      ...(result.kind !== 'adverseMove' && { profitExit: Object.freeze({ targetNetPct: result.targetMovePct ?? 0, roundTripFeePct: 0 }) }),
+    });
+    lastCountertrendExit = { symbol, positionIdx };
+    prepared.set(proposal, { revision: context.revision, signal: signal ?? shutdown.signal,
+      exit: { position: { ...row }, accountAsOfMs, environment: context.config.environment, policy, kind: result.kind } });
+    return proposal;
+  }
+
+  return {
+    liveDecisions: true,
+    ...(strategyPreparation?.countertrendExit && { accountRuleExits: true }),
+    sample({ context, account, nowMs = now() } = {}) { return Boolean(build({ context, account, nowMs })?.input); },
+    async decide({ purpose = 'live', context, account, accountAsOfMs, manualScopes = [], entriesAllowed, signal, onModelStart, onModelUsage } = {}) {
+      if (shutdown.signal.aborted || signal?.aborted || purpose !== 'live') return skipped;
+      const at = now();
+      const sample = build({ context, account, nowMs: at });
+      if (pending) return skipped;
+      if (!sample && latestRevision !== context?.revision) return noEvidence;
+      if (!context?.config || context.agentId !== agentId || context.config.mode !== 'trade') return noEvidence;
+      const revision = context.revision;
+      if (strategyPreparation && !matchesStrategyPreparation(strategyPreparation, { agentId, revision, config: context.config })) {
+        return preparationChanged;
+      }
+      const countertrend = readCountertrendPolicy(strategyPreparation, context.config);
+      if (countertrend) {
+        const exit = planAccountExit({ context, account, accountAsOfMs, manualScopes, policy: countertrend, signal, at });
+        if (exit) return exit;
+      }
+      if (!sample?.input) return noEvidence;
+      const plannedReversal = readReversalEntryCriteria(strategyPreparation, context.config);
+      const reversalEntryCriteria = plannedReversal && sample.input.config.entryCriteria?.includes(plannedReversal)
+        ? plannedReversal : undefined;
+      const evidence = { ...sample.evidence, allowReversal: Boolean(reversalEntryCriteria) };
+      const references = indicatorRefs(context.config);
+      const withPine = references.length > 0;
+      const allowEntry = entriesAllowed === true;
+      const turn = { abort: new AbortController() };
+      let turnSignal;
+      try { turnSignal = AbortSignal.any([shutdown.signal, turn.abort.signal, ...(signal ? [signal] : [])]); }
+      catch { return skipped; }
+      pending = turn;
+      let transport;
+      const task = (async () => {
+        if (turnSignal.aborted) return undefined;
+        // The core projection is bounded and does not contain account credentials, IDs or arbitrary state.
+        const fullInput = { ...sample.input, entriesAllowed: allowEntry, ...(reversalEntryCriteria && { reversalEntryCriteria }) };
+        const modelInput = strategyPreparation ? compactPreparedDecision(fullInput, strategyPreparation) : fullInput;
+        if (!modelInput) return { failure: preparationTooLarge };
+        let receipt;
+        if (withPine) {
+          const pineInput = { ...modelInput, watchlist: modelInput.positions };
+          const collected = await collectLocalPine(pineInput, { agentId, signal: turnSignal,
+            readPine: (request, options) => readStrategyPine?.({ ...request, revision, references }, options),
+          });
+          attachLocalPine(pineInput, collected, strategyPreparation ? maxPreparedInputBytes : maxModelInputBytes, {
+            nowMs: now(), maxValueAgeMs: maxPineValueAgeMs, strategySelection: true,
+          });
+          modelInput.pine = pineInput.pine ?? { status: 'unavailable' };
+          const hasPineCandidate = modelInput.screeners.some(({ name, rows }) =>
+            rows.some(({ symbol }) => readyPineRow(modelInput.pine, name, symbol)));
+          modelInput.entriesAllowed = allowEntry && hasPineCandidate;
+          receipt = collected.response;
+        }
+        if (strategyPreparation) {
+          if (!modelInput.entriesAllowed && !modelInput.positions.length) {
+            return { failure: allowEntry ? pineUnavailable : entryBlocked };
+          }
+          if (Buffer.byteLength(JSON.stringify(modelInput)) > maxPreparedInputBytes) return { failure: preparationTooLarge };
+        }
+        if (turnSignal.aborted) return undefined;
+        transport = await getModel(withPine, turnSignal);
+        if (!transport || turnSignal.aborted) return undefined;
+        if (onModelAttempt) {
+          try { void Promise.resolve(onModelAttempt()).catch(() => undefined); }
+          catch { /* Telemetry must not gate a decision or expose an error. */ }
+        }
+        const disclosedMetrics = new Map();
+        let onToolCall;
+        if (withMarketTools) {
+          const positions = fullInput.positions.map(({ symbol }) => symbol);
+          const readMarket = createCozyMarketTools({
+            origin: apiOrigin, frameAsOfMs: evidence.nowMs, fetchImpl: marketFetch,
+            scopes: fullInput.screeners.map(({ name, rows }) => ({ name, rows, positions })),
+            onReadMetrics(screener, symbol, metrics) {
+              const key = decisionScope(screener, symbol);
+              const disclosed = disclosedMetrics.get(key) ?? new Set();
+              for (const metric of metrics) disclosed.add(metric);
+              disclosedMetrics.set(key, disclosed);
+            },
+          });
+          onToolCall = (name, args, { signal: toolSignal } = {}) =>
+            readMarket(name, args, { signal: toolSignal ? AbortSignal.any([toolSignal, turnSignal]) : turnSignal });
+        }
+        const raw = await transport.decide(modelInput, turnSignal, { onModelStart, onModelUsage, ...(onToolCall && { onToolCall }) });
+        return { raw, decisionAtMs: now(), pine: modelInput.pine, receipt, disclosedMetrics };
+      })().catch((error) => {
+        if (transport && error?.code === 'CODEX_SESSION_CLOSED') modelConnectionLost = true;
+        return { failure: modelFailures.get(error?.code) ?? noResponse };
+      })
+        .finally(() => { if (pending === turn) pending = undefined; });
+      const outcome = await untilAbort(task, turnSignal);
+      if (turnSignal.aborted || latestRevision !== revision) return skipped;
+      if (outcome?.failure) return outcome.failure;
+      if (outcome?.raw === undefined) return noResponse;
+      if (outcome.raw?.action === 'open' && outcome.raw.setup === 'reversal' && !evidence.allowReversal) return reversalDisabled;
+      const checked = validateDecision(outcome.raw, evidence);
+      if (!checked) return invalid;
+      if (countertrend && checked.action === 'close') return countertrendNoExit;
+      const disclosed = outcome.disclosedMetrics.get(decisionScope(checked.screener, checked.symbol));
+      if (strategyPreparation && checked.requiredMetrics.some((metric) => !strategyPreparation.metrics.includes(metric) && !disclosed?.has(metric))) {
+        return preparationEvidenceMissing;
+      }
+      if (checked.action === 'open' && !allowEntry) return entryBlocked;
+      if (countertrend && checked.action === 'open') {
+        const deviation = readEntryPriceDeviation(checked, evidence);
+        const signedMagnitude = checked.direction === 'long' ? -deviation : deviation;
+        if (!Number.isFinite(deviation) || Math.abs(deviation) > 1_000_000 || signedMagnitude < countertrend.minEntryDeviationPct) {
+          return entryDeviationUnavailable;
+        }
+        checked.entryPriceDeltaPct = deviation;
+        if (!checked.requiredMetrics.includes('price_delta_per')) checked.requiredMetrics.push('price_delta_per');
+      }
+      let pine;
+      if (checked.action === 'open' && withPine) {
+        const row = readyPineRow(outcome.pine, checked.screener, checked.symbol);
+        if (!row) return pineUnavailable;
+        pine = { ...row, receipt: outcome.receipt };
+        if (!pineStillCurrent(pine, outcome.decisionAtMs)) return pineUnavailable;
+      }
+      if (withPine) checked.reason = ['ready', 'partial'].includes(outcome.pine?.status)
+        ? 'Модель оценила стратегию с локальными значениями кастомных индикаторов.'
+        : 'Модель оценила стратегию. Свежие значения кастомных индикаторов недоступны.';
+      if (reportModelRecovery) {
+        checked.reason = `${modelRecovered}${checked.reason}`.slice(0, 500).replace(/[\uD800-\uDBFF]$/u, '').trimEnd();
+        reportModelRecovery = false;
+      }
+      const result = freeze(checked);
+      if (['open', 'close'].includes(result.action)) prepared.set(result, {
+        revision, evidence, signal: turnSignal, decisionAtMs: outcome.decisionAtMs, pine,
+      });
+      return result;
+    },
+    revalidateDecision(decision, { onRejection } = {}) {
+      const original = verifyProposal(decision, onRejection);
+      if (!original || original.exit) return false;
+      const { entryPriceDeltaPct: _entryPriceDeltaPct, ...validatedDecision } = decision;
+      if (!recheckDecisionFreshness(validatedDecision, {
+        initialEvidence: original.evidence, decisionAtMs: original.decisionAtMs, onRejection,
+      })) return false;
+      return !original.pine || pineStillCurrent(original.pine, now()) || rejectEntryRecheck(onRejection, 'unverified', pineUnavailable.reason);
+    },
+    revalidateAccountExit(decision, { account, accountAsOfMs, nowMs = now(), manualScopes = [], onRejection } = {}) {
+      const original = verifyProposal(decision, onRejection);
+      if (!original) return false;
+      const exit = original.exit;
+      if (!exit || !Array.isArray(manualScopes) || manualScopes.some((scope) => sameScope(scope, decision)) ||
+          accountAsOfMs < exit.accountAsOfMs || !readyExitAccount(account, exit.environment, accountAsOfMs, nowMs)) {
+        return rejectEntryRecheck(onRejection, 'unverified', 'Не подтверждён свежий снимок для выхода по стратегии.');
+      }
+      const matches = account.positions.filter((row) => sameScope(row, decision));
+      const [row] = matches;
+      if (matches.length !== 1 || row.ownerAgentId !== agentId || row.side !== decision.exposedSide ||
+          row.openedAtMs !== exit.position.openedAtMs || row.entryPrice !== exit.position.entryPrice ||
+          row.entryPriceDeltaPct !== exit.position.entryPriceDeltaPct || row.size !== exit.position.size) {
+        return rejectEntryRecheck(onRejection, 'unverified', 'Состояние позиции изменилось до отправки заявки.');
+      }
+      const current = countertrendExit(row, accountAsOfMs, exit.policy);
+      return current?.kind === exit.kind || rejectEntryRecheck(onRejection, 'unverified', 'Условие выхода по стратегии больше не подтверждается.');
+    },
+    close() {
+      if (!closing) {
+        shutdown.abort();
+        closing = Promise.allSettled([
+          Promise.resolve().then(async () => {
+            await modelChange?.catch(() => undefined);
+            await model?.close();
+          }),
+          Promise.resolve().then(() => readStrategyPine?.close?.()),
+        ]).then(() => undefined);
+      }
+      return closing;
+    },
+  };
+}

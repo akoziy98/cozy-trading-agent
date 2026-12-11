@@ -1,0 +1,207 @@
+import { createHash } from 'node:crypto';
+import { intervals, requestSchema, resolveWorkspaceIndicator, screenerKey } from './config.mjs';
+
+const MAX_CACHE = 256;
+const MAX_CONCURRENT_ROWS = 4;
+const MAX_BACKGROUND_READS = 4;
+const MAX_CLOCK_AHEAD_MS = 2_000;
+const MAX_PLOTS = 8;
+const engineStatuses = new Set(['waiting-data', 'calculating', 'insufficient-history', 'stale', 'error', 'disabled']);
+const digest = (value) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+
+export function createPineService({ config, candleSource, engine, workspaceCatalog, strategyBindings, now = Date.now, replyBudgetMs = 1_300 }) {
+  const cache = new Map();
+  const activeReads = new Map();
+  const resolved = new WeakMap();
+
+  function resolve(binding) {
+    if (!binding.workspace) return binding;
+    const saved = workspaceCatalog?.get(binding.workspace);
+    if (!saved) { resolved.delete(binding); return undefined; }
+    const previous = resolved.get(binding);
+    if (previous?.saved === saved.indicator) return previous.value;
+    const value = resolveWorkspaceIndicator(binding, saved);
+    resolved.set(binding, { saved: saved.indicator, value });
+    return value;
+  }
+
+  function configurationStatus(latest, indicator) {
+    if (!latest) return 'unavailable';
+    if (latest.disabled) return 'disabled';
+    if (latest.executionId !== indicator.executionId || JSON.stringify(latest.plotIds) !== JSON.stringify(indicator.plotIds)) return 'stale';
+  }
+
+  function evaluate(indicator, snapshot) {
+    const { definition, executionId } = indicator;
+    const hash = digest(snapshot.candles);
+    const series = snapshot.key;
+    const key = { workspaceId: 'local-pine', consumerId: 'local-pine', context: 'screener', indicatorId: executionId,
+      revision: definition.revision, generation: 1, series };
+    const cacheKey = JSON.stringify([executionId, series, hash]);
+    const existing = cache.get(cacheKey);
+    cache.delete(cacheKey);
+    if (existing) {
+      cache.set(cacheKey, existing);
+      return existing.promise;
+    }
+    const entry = { promise: Promise.resolve().then(() => engine.evaluate({ key, definition, snapshot })) };
+    cache.set(cacheKey, entry);
+    if (cache.size > MAX_CACHE) cache.delete(cache.keys().next().value);
+    const discard = () => { if (cache.get(cacheKey) === entry) cache.delete(cacheKey); };
+    void entry.promise.then((value) => { if (!value || value.status === 'error') discard(); }, discard);
+    return entry.promise;
+  }
+
+  function current(candle, timeframe, clock) {
+    return Number.isSafeInteger(candle.eventTime) && candle.eventTime >= candle.openTime &&
+      candle.eventTime <= clock + MAX_CLOCK_AHEAD_MS && clock - candle.eventTime <= config.maxAgeMs &&
+      candle.openTime === Math.floor(clock / intervals[timeframe]) * intervals[timeframe];
+  }
+
+  async function cell(indicator, original, symbol) {
+    if (!original?.liveConnected || !original.candles?.length) return { status: 'waiting-data' };
+    if (!original.historyComplete) return { status: 'insufficient-history' };
+    const { timeframe } = indicator.column;
+    const { key } = original;
+    const candles = original.candles.slice(-500);
+    const candle = candles.at(-1);
+    if (key?.symbol !== symbol || key?.timeframe !== timeframe || !original.liveCurrent ||
+        (candleSource.isSnapshotCurrent && !candleSource.isSnapshotCurrent(original)) ||
+        !current(candle, timeframe, now())) return { status: 'stale' };
+    const result = await evaluate(indicator, { key, candles, historyComplete: true });
+    if (result?.status !== 'ready') return { status: engineStatuses.has(result?.status) ? result.status : 'error' };
+    if (result.asOf !== candle.eventTime || !current(candle, timeframe, now())) return { status: 'stale' };
+    const plots = new Map();
+    for (const { meta: { id, title }, points } of result.plots ?? []) {
+      if (indicator.plotId !== null && id !== indicator.plotId) continue;
+      const point = points.at(-1);
+      const reading = point?.time === candle.openTime && Number.isFinite(point.value)
+        ? { status: 'ready', value: point.value, asOfMs: result.asOf, candleOpenTimeMs: point.time }
+        : { status: 'insufficient-history' };
+      plots.set(id, { title, reading });
+    }
+    return { status: 'insufficient-history', plots };
+  }
+
+  function plan(input) {
+    const { agentId, screeners } = requestSchema.parse(input);
+    const bindings = config.agents?.get(agentId.toLowerCase());
+    const sources = screeners.map(({ name, symbols }) => {
+      const wanted = strategyBindings ?? bindings?.get(screenerKey(name)) ?? [];
+      const indicators = wanted.flatMap((binding) => {
+        const indicator = resolve(binding);
+        return indicator ? [{ binding, indicator }] : [];
+      });
+      return { name, symbols: [...new Set(symbols)], indicators, configured: wanted.length > 0,
+        hasAllSettings: wanted.length === indicators.length, rows: [] };
+    });
+    const jobs = [];
+    for (let offset = 0; jobs.length < config.maxSymbolsPerRead; offset++) {
+      const previous = jobs.length;
+      for (const source of sources) {
+        const symbol = source.symbols[offset];
+        if (symbol && source.indicators.length) {
+          const row = { symbol, indicators: new Map(), done: false };
+          source.rows.push(row);
+          jobs.push({ source, row });
+          if (jobs.length >= config.maxSymbolsPerRead) break;
+        }
+      }
+      if (jobs.length === previous) break;
+    }
+    const identity = JSON.stringify(sources.map(({ name, indicators, symbols, configured, hasAllSettings }) =>
+      [name, indicators.map(({ binding, indicator: { column, executionId, plotId, plotIds } }) =>
+        [binding.workspace, column.id, column.name, column.timeframe, plotId, plotIds, executionId]), configured, hasAllSettings, symbols]));
+    return { identity, sources, jobs };
+  }
+
+  async function warm({ jobs }) {
+    const reads = new Map();
+    let cursor = 0;
+    async function worker() {
+      for (;;) {
+        const job = jobs[cursor++];
+        if (!job) return;
+        for (const { binding, indicator } of job.source.indicators) {
+          const { id, timeframe } = indicator.column;
+          const { symbol } = job.row;
+          const seriesKey = `${symbol}/${timeframe}`;
+          try {
+            const status = configurationStatus(resolve(binding), indicator);
+            if (status) { job.row.indicators.set(id, { value: { status } }); continue; }
+            if (!reads.has(seriesKey)) reads.set(seriesKey, Promise.resolve().then(() => candleSource.snapshot({ symbol, timeframe })));
+            const snapshot = await reads.get(seriesKey);
+            const updatedStatus = configurationStatus(resolve(binding), indicator);
+            job.row.indicators.set(id, { value: updatedStatus ? { status: updatedStatus } : await cell(indicator, snapshot, symbol), snapshot });
+          } catch { job.row.indicators.set(id, { value: { status: 'unavailable' } }); }
+        }
+        job.row.done = true;
+      }
+    }
+    await Promise.all(Array.from({ length: Math.min(MAX_CONCURRENT_ROWS, jobs.length) }, worker));
+  }
+
+  function columnsFor(latest, status, rows) {
+    const { column, plotId, plotIds } = latest;
+    if (plotId !== null) return [{ column, status, baseId: column.id, plotId }];
+    if (status || (plotIds && plotIds.length > MAX_PLOTS)) return [];
+    const discovered = new Map();
+    for (const row of rows) {
+      for (const [id, { title }] of row.indicators.get(column.id)?.value.plots ?? []) {
+        if (!discovered.has(id)) discovered.set(id, title);
+      }
+    }
+    const selected = plotIds ?? [...discovered.keys()];
+    if (selected.length > MAX_PLOTS) return [];
+    return [...new Set(selected)].map((id) => ({
+      column: { ...column, id: `pine_${digest([column.id, id]).slice(0, 40)}`,
+        name: selected.length === 1 ? column.name : `${column.name.slice(0, 120)} · ${(discovered.get(id) || id).replace(/[\x00-\x1f\x7f]/gu, ' ').slice(0, 77)}` },
+      status, baseId: column.id, plotId: id,
+    }));
+  }
+
+  function response({ sources }) {
+    const clock = now();
+    return { screeners: sources.map(({ name, indicators, symbols, configured, hasAllSettings, rows }) => {
+      const groups = indicators.map(({ binding, indicator }) => {
+        const latest = resolve(binding);
+        return latest ? columnsFor(latest, configurationStatus(latest, indicator), rows) : [];
+      });
+      const columns = groups.flat();
+      const selectionComplete = hasAllSettings && groups.length > 0 && groups.every((group) => group.length > 0);
+      return {
+        ...(name !== undefined && { name }), configured, columns: columns.map(({ column }) => column),
+        ...(strategyBindings && { selectionComplete }),
+        rows: columns.length ? rows.map((row) => ({ symbol: row.symbol, indicators: Object.fromEntries(columns.map(({ column: { id, timeframe }, status, baseId, plotId }) => {
+          if (status) return [id, { status }];
+          const entry = row.indicators.get(baseId);
+          const snapshot = entry?.snapshot;
+          const value = entry?.value.plots?.get(plotId)?.reading ?? { status: entry?.value.status ?? 'waiting-data' };
+          const expired = value.status === 'ready' &&
+            (!current({ openTime: value.candleOpenTimeMs, eventTime: value.asOfMs }, timeframe, clock) ||
+              (candleSource.isSnapshotCurrent && !candleSource.isSnapshotCurrent(snapshot)));
+          return [id, expired ? { status: 'stale' } : value];
+        })) })) : [],
+        complete: selectionComplete && columns.every(({ status }) => status !== 'stale') &&
+          rows.length === symbols.length && rows.every(({ done }) => done),
+      };
+    }) };
+  }
+
+  async function read(input) {
+    const newPlan = plan(input);
+    if (!newPlan.jobs.length) return response(newPlan);
+    const { identity } = newPlan;
+    let active = activeReads.get(identity);
+    if (!active && activeReads.size < MAX_BACKGROUND_READS) {
+      active = { plan: newPlan, done: warm(newPlan).finally(() => activeReads.delete(identity)) };
+      activeReads.set(identity, active);
+    }
+    if (!active) return response(newPlan);
+    let timer;
+    try { await Promise.race([active.done, new Promise((resolve) => { timer = setTimeout(resolve, replyBudgetMs); })]); }
+    finally { clearTimeout(timer); }
+    return response(active.plan);
+  }
+  return { read };
+}

@@ -1,0 +1,1154 @@
+import { randomUUID } from 'node:crypto';
+import { performance } from 'node:perf_hooks';
+import { z } from 'zod';
+import { marketScopes, readContextBody, screenerKey, screenerName } from './agent-market-context.mjs';
+import { uuid } from './state.mjs';
+import { collectDynamicsMarket } from './decisions/dynamics-market.mjs';
+import { assessPositionRisk, readPositionRiskLimits } from './decisions/position-risk.mjs';
+import { readExecutionSettings } from './execution-settings.mjs';
+import { CozyRateLimitError, readCozyRateLimit, retryDelay } from './cozy-rate-limit.mjs';
+
+const HEARTBEAT_MS = 3_000;
+const CONTROL_POLL_MS = 2_000;
+const CONTROL_VALID_MS = 5_000;
+const MAX_LEASE_MS = 15_000;
+const MAX_TRADE_AUTHORIZATION_MS = 15_000;
+const MAX_HTTP_MS = 4_000;
+const RISK_POLL_MS = 2_000;
+const RISK_AGE_MS = 5_000;
+const LIVE_MODEL_MS = 30_000;
+const SYMBOL = /^[A-Z0-9]{1,32}USDT$/;
+const ORDER_ID = /^[A-Za-z0-9_-]+$/;
+const ACTIONS = ['wait', 'hold', 'open', 'reduce', 'close'];
+const OPERATIONS = ['preview', 'cancelEntries', 'stop', 'takeover', 'handback'];
+const TRADE_STATUSES = ['accepted', 'partial', 'filled', 'uncertain', 'rejected', 'cancelled'];
+const SOURCE_AGE_MS = { prices: 5_000, price_window: 5_000, frequency_feature: 5_000, liquidations: 60_000, balance: 60_000 };
+const tradeAuthorizationPayload = z.object({
+  serverTime: z.iso.datetime(),
+  tradeAuthorization: z.object({
+    expiresAt: z.iso.datetime(),
+    durationMs: z.number().int().positive().max(MAX_TRADE_AUTHORIZATION_MS),
+  }),
+});
+
+const sameAck = (left, right) => left?.commandVersion === right.commandVersion &&
+  left?.globalPauseVersion === right.globalPauseVersion && left?.revision === right.revision;
+const sameScope = (left, right) => Boolean(left && right && left.symbol === right.symbol && left.positionIdx === right.positionIdx);
+const hasScope = (value) => SYMBOL.test(value?.symbol) && [0, 1, 2].includes(value?.positionIdx);
+const shortText = (value) => typeof value === 'string' ? value.replaceAll('\0', '').slice(0, 500) : undefined;
+const journalSecret = /cozy_agent_[A-Za-z0-9_-]{20,}|\b(?:sk|sess)-[A-Za-z0-9_-]{16,}|(?:api[_ -]?(?:key|secret)|password|token)\s*[:=]\s*["']?[A-Za-z0-9_./+\-=]{12,}|\bBearer\s+[A-Za-z0-9_./+\-=]{12,}/iu;
+
+function journalExplanation(value) {
+  if (typeof value !== 'string') return;
+  const singleLine = value.toWellFormed().replace(/[\s\u0000-\u001f\u007f-\u009f]+/gu, ' ').trim();
+  if (journalSecret.test(singleLine)) return;
+  return singleLine.slice(0, 500).replace(/[\uD800-\uDBFF]$/u, '').trimEnd() || undefined;
+}
+
+class TradeBlocked extends Error {
+  constructor(reason, explanation) {
+    super(reason);
+    this.explanation = explanation;
+  }
+}
+
+class CozyControlRejection extends Error {}
+
+function freshObservation(market, row, metric, elapsed) {
+  const value = row?.metrics?.[metric];
+  if (!Number.isFinite(value) || market.snapshotStatus !== 'fresh') return;
+  const hasRowSource = Object.hasOwn(market.rowMetricSources ?? {}, metric);
+  const key = hasRowSource ? market.rowMetricSources[metric] : market.metricSources?.[metric];
+  const source = hasRowSource ? row.sources?.[key] : market.sources?.[key];
+  if (source?.status === 'fresh' && Number.isFinite(source.asOfMs) && Number.isFinite(source.ageMs) &&
+      source.ageMs >= 0 && source.ageMs + elapsed <= SOURCE_AGE_MS[key]) return value;
+}
+
+export function freshRows(market, elapsed) {
+  return market.rows.map((row) => ({
+    symbol: row.symbol,
+    metrics: Object.fromEntries(Object.keys(row.metrics).flatMap((metric) => {
+      const value = freshObservation(market, row, metric, elapsed);
+      return value === undefined ? [] : [[metric, value]];
+    })),
+  }));
+}
+
+function freshInput(scopes, elapsed) {
+  const markets = scopes.map(({ name, market }) => ({ name, rows: freshRows(market, elapsed) }));
+  return {
+    freshRows: markets[0].rows,
+    ...(markets[0].name !== undefined && { freshMarkets: markets }),
+  };
+}
+
+function findScope(scopes, name) {
+  if (name === undefined) return scopes[0];
+  return scopes.find((scope) => scope.name !== undefined && screenerKey(scope.name) === screenerKey(name));
+}
+
+const symbolSourceKey = (scope, symbol) => `${scope.name ?? ''}\0${symbol}`;
+
+function readDecision(value) {
+  if (!ACTIONS.includes(value?.action)) throw new Error('Invalid strategy action');
+  if (value.symbol !== undefined && !SYMBOL.test(value.symbol)) throw new Error('Invalid strategy symbol');
+  if (value.screener !== undefined && !screenerName.safeParse(value.screener).success) throw new Error('Invalid strategy screener');
+  if (value.requiredMetrics !== undefined && (!Array.isArray(value.requiredMetrics) ||
+      value.requiredMetrics.length > 32 || value.requiredMetrics.some((metric) => typeof metric !== 'string')))
+    throw new Error('Invalid strategy metric requirements');
+  if (['open', 'reduce', 'close'].includes(value.action) && !hasScope(value)) throw new Error('Invalid strategy position scope');
+  if (value.action === 'open' && (!['Buy', 'Sell'].includes(value.side) ||
+      (value.positionIdx === 1 && value.side !== 'Buy') || (value.positionIdx === 2 && value.side !== 'Sell')))
+    throw new Error('Invalid strategy entry side');
+  return value;
+}
+
+function leaseDeadline(response, sentAt, previousAck, acknowledgement) {
+  const { lease, serverTime, command, globalPause, revision } = response;
+  if (!lease || !command.enabled || command.stopped === true || globalPause.paused || revision === null ||
+      !sameAck(previousAck, acknowledgement) || !sameAck(response.acknowledgement, acknowledgement)) return 0;
+  const duration = Math.min(MAX_LEASE_MS, lease.durationMs, Date.parse(lease.expiresAt) - Date.parse(serverTime));
+  return duration > 0 ? sentAt + duration : 0;
+}
+
+function tradeAuthorizationDeadline(response, sentAt, previousAck, acknowledgement) {
+  if (response.command.stopped === true || response.revision === null ||
+      !sameAck(previousAck, acknowledgement) || !sameAck(response.acknowledgement, acknowledgement)) return 0;
+  const parsed = tradeAuthorizationPayload.safeParse(response);
+  if (!parsed.success) return 0;
+  const { serverTime, tradeAuthorization: { durationMs, expiresAt } } = parsed.data;
+  // Charge the heartbeat round trip against the grant without trusting the local wall clock.
+  const duration = Math.min(durationMs, Date.parse(expiresAt) - Date.parse(serverTime));
+  return duration > 0 ? sentAt + duration : 0;
+}
+
+function operationState(status, reason, fields = {}) {
+  return { phase: 'final', status, result: { reason, ...fields } };
+}
+
+function riskNumber(value) {
+  if (typeof value === 'string' && /^\d+(?:\.\d+)?$/.test(value)) value = Number(value);
+  if (Number.isFinite(value) && value >= 0 && value <= Number.MAX_SAFE_INTEGER) return value;
+}
+
+const NOTIONAL_DECIMALS = 18;
+const NOTIONAL_SCALE = 10n ** BigInt(NOTIONAL_DECIMALS);
+
+function riskNotional(value, roundUp = true) {
+  if (riskNumber(value) === undefined) return;
+  const parsed = /^(\d+)(?:\.(\d+))?(?:e([+-]?\d+))?$/u.exec(String(value));
+  if (!parsed) return;
+  const [, whole, fraction = '', exponent = '0'] = parsed;
+  const decimal = BigInt(whole + fraction);
+  const shift = NOTIONAL_DECIMALS + Number(exponent) - fraction.length;
+  if (shift >= 0) return decimal * (10n ** BigInt(shift));
+  const divisor = 10n ** BigInt(-shift);
+  return (decimal + (roundUp ? divisor - 1n : 0n)) / divisor;
+}
+
+function formatRiskNotional(value) {
+  const fraction = String(value % NOTIONAL_SCALE).padStart(NOTIONAL_DECIMALS, '0').replace(/0+$/u, '');
+  return `${value / NOTIONAL_SCALE}${fraction ? `,${fraction}` : ''}`;
+}
+
+const isOpenPosition = (position) => riskNumber(position.size) !== 0;
+const isEntryOrder = (order) => order.open !== false && order.reduceOnly !== true;
+const entryScopeKey = ({ symbol, positionIdx }) => `${symbol}:${positionIdx}`;
+
+function hasAccountRows(account) {
+  return Array.isArray(account?.positions) && Array.isArray(account?.orders) &&
+    [...account.positions, ...account.orders].every((item) => item && typeof item === 'object');
+}
+
+function openingExposure(account, agentId) {
+  return [
+    ...account.positions.filter((position) => position.ownerAgentId === agentId && isOpenPosition(position)).map((position) => ({
+      ...position, amount: riskNumber(position.size) > 0 ? riskNotional(position.notionalUsdt) : undefined,
+    })),
+    ...account.orders.filter((order) => isEntryOrder(order) && (account.exclusive === true || order.ownerAgentId === agentId)).map((order) => ({
+      ...order, amount: order.open === true ? riskNotional(order.remainingNotionalUsdt) : undefined,
+    })),
+  ];
+}
+
+function entrySlotReason(account, config, agentId) {
+  const limit = config.limits?.maxPositions;
+  if (!Number.isSafeInteger(limit) || limit <= 0 || !hasAccountRows(account)) return;
+  const exposure = openingExposure(account, agentId);
+  if (exposure.some((item) => !hasScope(item) || item.amount === undefined)) return;
+  const occupied = new Set(exposure.map(entryScopeKey)).size;
+  if (occupied >= limit) return `Лимит слотов исчерпан. Занято ${occupied} из ${limit}.`;
+}
+
+function authorizeAccount(account, config, intent, agentId, planned) {
+  if (account?.ready !== true)
+    throw new TradeBlocked('accountUncertain', 'Брокер не подтвердил актуальный снимок счёта.');
+  if (account.environment !== config.environment)
+    throw new TradeBlocked('accountUncertain', 'Среда биржевого счёта не совпадает с настройками алгоритма.');
+  if (!hasAccountRows(account))
+    throw new TradeBlocked('accountUncertain', 'Снимок счёта не содержит проверяемых данных о позициях и заявках.');
+  const owned = (item) => item.ownerAgentId === agentId;
+  const overlaps = (item) => item.symbol === intent.symbol && (!hasScope(item) || sameScope(item, intent));
+  const unmanaged = (item) => overlaps(item) && !owned(item);
+  const unmanagedOverlap = 'С действием пересекается позиция или заявка, которой агент не управляет.';
+  if (account.exclusive !== true && !(Array.isArray(account.allowedScopes) &&
+      account.allowedScopes.some((scope) => sameScope(scope, intent)))) {
+    const occupied = account.positions.some((item) => isOpenPosition(item) && unmanaged(item)) ||
+      account.orders.some((item) => isEntryOrder(item) && unmanaged(item));
+    throw new TradeBlocked('accountUncertain', occupied ? unmanagedOverlap : 'Брокер не подтвердил, что агенту доступна эта сторона позиции.');
+  }
+  const positions = account.positions.filter(isOpenPosition);
+  if (intent.action !== 'open') {
+    if (!positions.some((position) => owned(position) && sameScope(position, intent) && riskNumber(position.size) > 0))
+      throw new TradeBlocked('accountUncertain', 'Не подтверждена открытая позиция, которой управляет агент.');
+    return;
+  }
+  const entries = account.orders.filter(isEntryOrder);
+  if ([...positions, ...entries].some(unmanaged)) throw new TradeBlocked('accountUncertain', unmanagedOverlap);
+  if (intent.entryPriceDeltaPct !== undefined && positions.some((position) => sameScope(position, intent))) {
+    throw new TradeBlocked('limitReached', 'Для входа с подтверждённой амплитудой нужен свободный слот. На этой стороне уже открыта позиция.');
+  }
+  const scopes = new Set([entryScopeKey(intent)]);
+  let total = 0n;
+  for (const item of openingExposure(account, agentId)) {
+    if (!hasScope(item) || item.amount === undefined)
+      throw new TradeBlocked('accountUncertain', 'Брокер не подтвердил объём или сторону открытой позиции или действующей заявки.');
+    scopes.add(entryScopeKey(item));
+    total += item.amount;
+  }
+  const { entryNotionalUsdt, maxTotalNotionalUsdt, maxPositions } = config.limits;
+  const target = riskNotional(entryNotionalUsdt);
+  const limit = riskNotional(maxTotalNotionalUsdt, false);
+  if (!(target > 0n) || !(limit > 0n) || !Number.isSafeInteger(maxPositions) || maxPositions <= 0 || scopes.size > maxPositions)
+    throw new TradeBlocked('limitReached', 'Новый вход не укладывается в настроенные лимиты объёма или числа позиций.');
+  const amount = planned === undefined ? target : riskNotional(planned?.entryNotionalUsdt);
+  if (!(amount > 0n)) throw new TradeBlocked('accountUncertain', 'Брокер не подтвердил номинал подготовленной заявки.');
+  if (total + amount > limit) {
+    const newOrder = planned !== undefined && amount > target ? 'После округления до минимума Bybit заявке нужно до' : 'Новой заявке нужно до';
+    throw new TradeBlocked('limitReached',
+      `${newOrder} ${formatRiskNotional(amount)} USDT. Уже занято ${formatRiskNotional(total)} USDT, общий лимит ${formatRiskNotional(limit)} USDT.`);
+  }
+}
+
+export class AgentRuntime {
+  #origin;
+  #agentId;
+  #token;
+  #store;
+  #adapter;
+  #now;
+  #wallNow;
+  #log;
+  #logTradeTiming;
+  #timer;
+  #closed = false;
+  #heartbeatTask;
+  #pollTask;
+  #decisionTask;
+  #operationTask;
+  #riskTask;
+  #riskConfig;
+  #riskState;
+  #sampleTask;
+  #sample;
+  #nextRisk = 0;
+  #nextSample = 0;
+  #lastRiskExitScope;
+  #nextHeartbeat = 0;
+  #nextPoll = 0;
+  #heartbeatInterval = HEARTBEAT_MS;
+  #pollInterval = CONTROL_POLL_MS;
+  #scheduledControl = false;
+  #canBundleOperations = false;
+  #bundledOperations = false;
+  #bundlingHeartbeat = false;
+  #controlAuthority = 0;
+  #nextDecision = 0;
+  #decisionInterval = 10_000;
+  #pollDeadline = 0;
+  #leaseDeadline = 0;
+  #tradeAuthorizationDeadline = 0;
+  #executionSettings;
+  #control;
+  #stop;
+  #operations = [];
+  #operationQueue = [];
+  #manualScopes = [];
+  #entryWindowMs;
+  #entryWindow;
+  #onWindowEnd;
+  #windowEndReported = false;
+  #marketRetryUntil = 0;
+
+  constructor({ apiOrigin, agentId, token, store, adapter, now = () => performance.now(), wallNow = Date.now, log = () => {},
+    logTradeTiming = false, entryWindowMs, onWindowEnd = () => {} }) {
+    const origin = new URL(apiOrigin);
+    if (origin.protocol !== 'https:' && !(origin.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(origin.hostname)))
+      throw new Error('Cozy API needs HTTPS or local HTTP');
+    if (!uuid.test(agentId) || !token || typeof adapter?.decide !== 'function') throw new Error('Cozy agent, token and decision adapter are required');
+    this.#origin = origin.origin;
+    this.#agentId = agentId;
+    this.#token = token;
+    this.#store = store;
+    this.#adapter = adapter;
+    this.#now = now;
+    this.#wallNow = wallNow;
+    this.#log = log;
+    this.#logTradeTiming = logTradeTiming === true;
+    this.#stop = store.stop;
+    if (entryWindowMs !== undefined && (!Number.isSafeInteger(entryWindowMs) || entryWindowMs <= 0 || typeof onWindowEnd !== 'function'))
+      throw new Error('Invalid runtime entry window');
+    this.#entryWindowMs = entryWindowMs;
+    this.#onWindowEnd = onWindowEnd;
+  }
+
+  async #request(path, body, extraHeaders) {
+    const route = path.split('?')[0];
+    if (route === '/context' && this.#now() < this.#marketRetryUntil) {
+      throw new CozyRateLimitError('market', Date.now() + this.#marketRetryUntil - this.#now());
+    }
+    const response = await fetch(`${this.#origin}/api/agent/v1/agents/${this.#agentId}${path}`, {
+      method: body === undefined ? 'GET' : 'POST',
+      headers: { ...extraHeaders, authorization: `Bearer ${this.#token}`,
+        ...(body === undefined ? {} : { 'content-type': 'application/json' }) },
+      body: body === undefined ? undefined : JSON.stringify(body),
+      redirect: 'error',
+      signal: AbortSignal.timeout(MAX_HTTP_MS),
+    });
+    if (response.status === 429) {
+      const error = await readCozyRateLimit(response, route === '/context' ? 'market' : 'api');
+      if (route === '/context') {
+        this.#marketRetryUntil = Math.max(this.#marketRetryUntil, this.#now() + retryDelay(error));
+        this.#sample = undefined;
+      }
+      throw error;
+    }
+    if (!response.ok) {
+      const message = `Cozy ${route} HTTP ${response.status}`;
+      if ((route === '/heartbeat' || route === '/operations/poll') && [401, 403, 409].includes(response.status)) {
+        throw new CozyControlRejection(message);
+      }
+      throw new Error(message);
+    }
+    if (response.status === 204) return undefined;
+    return route.endsWith('/context') || route === '/runtime-config' ? readContextBody(response) : response.json();
+  }
+
+  #intervalWork() {
+    const now = this.#now();
+    const windowOpen = this.#entryWindowOpen();
+    if (!windowOpen && this.#entryWindow && !this.#windowEndReported) {
+      this.#windowEndReported = true;
+      this.#decisionTask?.controller?.abort();
+      // Let the cancelled turn settle before collecting its last usage update.
+      // Heartbeats and the independent risk loop continue unchanged.
+      void Promise.resolve(this.#decisionTask?.task).then(() => this.#onWindowEnd(this.#entryWindow))
+        .catch(() => this.#log('Cozy entry window summary failed'));
+    }
+    if (now >= this.#nextHeartbeat && !this.#heartbeatTask) {
+      this.#nextHeartbeat = now + this.#heartbeatInterval;
+      void this.heartbeat();
+    }
+    if (now >= this.#nextPoll && this.#control && !this.#pollTask && !this.#bundledOperations && !this.#bundlingHeartbeat) {
+      this.#nextPoll = now + this.#pollInterval;
+      void this.poll();
+    }
+    if (this.#operationQueue.length && !this.#operationTask && (!this.#decisionTask || this.#adapter.liveDecisions)) void this.processOperations();
+    if (this.#adapter.enforceRisk && now >= this.#nextRisk && this.#control?.revision && now < this.#pollDeadline) {
+      this.#nextRisk = now + RISK_POLL_MS;
+      void this.superviseRisk();
+    }
+    if (windowOpen && this.#adapter.liveDecisions && now >= Math.max(this.#nextSample, this.#marketRetryUntil) &&
+        this.#control?.revision && !this.#stopped() && now < this.#pollDeadline) {
+      this.#nextSample = now + this.#decisionInterval;
+      void this.#sampleMarket(this.#control.revision).catch(() => this.#log('Cozy market sample unavailable'));
+    }
+    const canCheckAccount = this.#adapter.liveDecisions && this.#adapter.accountRuleExits === true;
+    if (windowOpen && now >= this.#nextDecision && (canCheckAccount || now >= this.#marketRetryUntil) &&
+        this.#control?.revision && now < this.#pollDeadline) {
+      this.#nextDecision = now + this.#decisionInterval;
+      void this.cycle();
+    }
+  }
+
+  #entryWindowOpen() {
+    if (this.#entryWindowMs === undefined) return true;
+    return this.#entryWindow !== undefined && !this.#windowEndReported &&
+      this.#now() < this.#entryWindow.deadline && this.#wallNow() < this.#entryWindow.endsAt;
+  }
+
+  start() {
+    if (this.#closed || this.#timer) return;
+    if (this.#entryWindowMs !== undefined) {
+      const startedAt = this.#wallNow();
+      this.#entryWindow = Object.freeze({ startedAt, endsAt: startedAt + this.#entryWindowMs,
+        deadline: this.#now() + this.#entryWindowMs });
+    }
+    this.#intervalWork();
+    this.#timer = setInterval(() => this.#intervalWork(), 250);
+    return this.#entryWindow;
+  }
+
+  async close() {
+    this.#closed = true;
+    this.#leaseDeadline = 0;
+    this.#tradeAuthorizationDeadline = 0;
+    clearInterval(this.#timer);
+    this.#decisionTask?.controller?.abort();
+    await Promise.allSettled([this.#heartbeatTask, this.#pollTask, this.#decisionTask?.task, this.#operationTask, this.#riskTask, this.#sampleTask?.task]);
+    try {
+      try { await this.#adapter.close?.(); } finally { await this.#adapter.broker?.close?.(); }
+    } finally {
+      await this.#store.close();
+    }
+  }
+
+  heartbeat() {
+    if (this.#closed || this.#heartbeatTask) return this.#heartbeatTask;
+    const authority = this.#controlAuthority;
+    // HTTP dispatch order does not establish which request reads operations first in PostgreSQL.
+    this.#bundlingHeartbeat = this.#canBundleOperations && !this.#pollTask;
+    this.#heartbeatTask = this.#heartbeat(authority).catch((error) => {
+      if (this.#closed || authority !== this.#controlAuthority) return;
+      if (error instanceof CozyRateLimitError) {
+        this.#nextHeartbeat = Math.max(this.#nextHeartbeat, this.#now() + retryDelay(error));
+      }
+      this.#leaseDeadline = 0;
+      this.#tradeAuthorizationDeadline = 0;
+      if (this.#bundledOperations) {
+        this.#bundledOperations = false;
+        this.#pollDeadline = 0;
+      }
+      if (this.#bundlingHeartbeat) this.#nextPoll = 0;
+      if (error instanceof CozyControlRejection) this.#fenceControlAuthority();
+      this.#decisionTask?.controller?.abort();
+      this.#log('Cozy heartbeat failed');
+    }).finally(() => {
+      this.#bundlingHeartbeat = false;
+      this.#heartbeatTask = undefined;
+    });
+    return this.#heartbeatTask;
+  }
+
+  async #heartbeat(authority) {
+    const sentAt = this.#now();
+    const prior = this.#control;
+    const previousAck = prior && (!this.#decisionTask || prior.revision === this.#decisionTask.revision)
+      ? prior.acknowledgement : undefined;
+    const response = await this.#request('/heartbeat', {
+      runId: this.#store.runId, acknowledgement: previousAck,
+      ...(prior?.strategyPineRequired === true && this.#adapter.strategyPine === true && { strategyPine: true }),
+    }, this.#bundlingHeartbeat ? { 'X-Cozy-Heartbeat-Operations': '1' } : undefined);
+    if (this.#closed || authority !== this.#controlAuthority) return;
+    const { command, globalPause, revision } = response;
+    if (!Number.isInteger(command?.version) || typeof command?.enabled !== 'boolean' ||
+        (command.stopped !== undefined && typeof command.stopped !== 'boolean') ||
+        !Number.isInteger(globalPause?.version) || typeof globalPause?.paused !== 'boolean' ||
+        !(revision === null || Number.isInteger(revision))) throw new Error('Invalid heartbeat');
+    const acknowledgement = { commandVersion: command.version, globalPauseVersion: globalPause.version, revision };
+    this.#leaseDeadline = leaseDeadline(response, sentAt, previousAck, acknowledgement);
+    this.#tradeAuthorizationDeadline = tradeAuthorizationDeadline(response, sentAt, previousAck, acknowledgement);
+    this.#control = { ...response, acknowledgement };
+    this.#applyExecutionSettings(response.executionSettings);
+    this.#applyControlSchedule(response.controlSchedule, sentAt);
+    if (prior && !sameAck(prior.acknowledgement, acknowledgement)) {
+      this.#decisionTask?.controller?.abort();
+      this.#riskState = undefined;
+      this.#nextRisk = 0;
+      if (prior.revision !== revision) {
+        this.#sample = undefined;
+        this.#riskConfig = undefined;
+        this.#nextSample = 0;
+        this.#lastRiskExitScope = undefined;
+        this.#clearOperationState();
+        this.#nextPoll = 0;
+      }
+    }
+    this.#canBundleOperations = response.controlProtocolVersion === 2;
+    if (this.#bundlingHeartbeat && this.#canBundleOperations && response.operationState) {
+      this.#bundledOperations = this.#acceptOperations(response.operationState, sentAt);
+    } else if (this.#bundlingHeartbeat) {
+      if (this.#bundledOperations) this.#pollDeadline = 0;
+      this.#bundledOperations = false;
+      this.#nextPoll = 0;
+    }
+  }
+
+  #applyControlSchedule(schedule, sentAt) {
+    const validPeriod = (value) => Number.isSafeInteger(value) && value >= 1_000 && value <= 3_000;
+    if (!validPeriod(schedule?.heartbeatIntervalMs) || !validPeriod(schedule?.pollIntervalMs)) {
+      this.#heartbeatInterval = HEARTBEAT_MS;
+      this.#pollInterval = CONTROL_POLL_MS;
+      return;
+    }
+    this.#heartbeatInterval = schedule.heartbeatIntervalMs;
+    this.#pollInterval = schedule.pollIntervalMs;
+    if (!this.#scheduledControl) {
+      const maximum = Number.isSafeInteger(schedule.startJitterMs) ? Math.min(500, Math.max(0, schedule.startJitterMs)) : 0;
+      this.#nextPoll = this.#now() + Math.floor(Math.random() * (maximum + 1));
+      this.#nextHeartbeat = sentAt + this.#heartbeatInterval + Math.floor(Math.random() * (maximum + 1));
+      this.#scheduledControl = true;
+    }
+  }
+
+  #applyExecutionSettings(value) {
+    const broker = this.#adapter.broker;
+    if (typeof broker?.setExecutionSettings !== 'function') return;
+    const settings = readExecutionSettings(value);
+    // Absent data from an older server or malformed data must not replace the last valid policy.
+    if (!settings || Object.keys(settings).every((key) => settings[key] === this.#executionSettings?.[key])) return;
+    broker.setExecutionSettings(settings);
+    this.#executionSettings = settings;
+  }
+
+  poll() {
+    if (this.#closed || !this.#control || this.#pollTask || this.#bundledOperations || this.#bundlingHeartbeat) return this.#pollTask;
+    const sentAt = this.#now();
+    const revision = this.#control.revision;
+    const authority = this.#controlAuthority;
+    this.#pollTask = this.#request('/operations/poll', { runId: this.#store.runId }).then((response) => {
+      if (!this.#closed && authority === this.#controlAuthority && this.#control?.revision === revision) {
+        this.#acceptOperations(response, sentAt);
+      }
+    }).catch((error) => {
+      if (this.#closed || authority !== this.#controlAuthority) return;
+      if (error instanceof CozyControlRejection) this.#fenceControlAuthority();
+      else if (this.#control?.revision !== revision) return;
+      if (error instanceof CozyRateLimitError) {
+        this.#nextPoll = Math.max(this.#nextPoll, this.#now() + retryDelay(error));
+      }
+      this.#pollDeadline = 0;
+      this.#decisionTask?.controller?.abort();
+      this.#log('Cozy operation poll failed');
+    }).finally(() => { this.#pollTask = undefined; });
+    return this.#pollTask;
+  }
+
+  #fenceControlAuthority() {
+    this.#controlAuthority++;
+    this.#leaseDeadline = 0;
+    this.#tradeAuthorizationDeadline = 0;
+    this.#clearOperationState();
+  }
+
+  #clearOperationState() {
+    this.#pollDeadline = 0;
+    this.#operations = [];
+    this.#operationQueue = [];
+    this.#manualScopes = [];
+  }
+
+  #acceptOperations({ operations, manualScopes }, sentAt) {
+    if (this.#now() >= sentAt + CONTROL_VALID_MS) {
+      this.#pollDeadline = 0;
+      this.#nextPoll = 0;
+      this.#decisionTask?.controller?.abort();
+      return false;
+    }
+    if (!Array.isArray(operations) || !Array.isArray(manualScopes) || manualScopes.some((scope) => !hasScope(scope)) ||
+        operations.some(({ id, type, status, scope }) => !uuid.test(id) || !OPERATIONS.includes(type) ||
+          !['pending', 'acknowledged', 'uncertain'].includes(status) || (['takeover', 'handback'].includes(type) && !hasScope(scope))))
+      throw new Error('Invalid operation poll');
+    this.#operations = operations;
+    this.#operationQueue = operations;
+    this.#manualScopes = manualScopes;
+    this.#pollDeadline = sentAt + CONTROL_VALID_MS;
+    if (operations.some(({ type }) => type !== 'preview')) this.#decisionTask?.controller?.abort();
+    return true;
+  }
+
+  cycle() {
+    const canCheckAccount = this.#adapter.liveDecisions && this.#adapter.accountRuleExits === true;
+    if (this.#closed || !this.#entryWindowOpen() || this.#decisionTask || this.#operationTask ||
+        !this.#control?.revision || (!canCheckAccount && this.#now() < this.#marketRetryUntil)) return;
+    const revision = this.#control.revision;
+    const controller = this.#adapter.liveDecisions ? new AbortController() : undefined;
+    const signal = controller && AbortSignal.any([controller.signal, AbortSignal.timeout(LIVE_MODEL_MS)]);
+    const task = (signal ? this.#liveCycle(revision, signal, controller.signal) : this.#cycle(revision)).catch(() => {
+      if (!signal?.aborted) this.#log('Cozy decision cycle failed');
+    })
+      .finally(() => { this.#decisionTask = undefined; });
+    this.#decisionTask = { task, revision, controller };
+    return task;
+  }
+
+  #canTrade(revision) {
+    return !this.#closed && this.#control?.revision === revision && !this.#stopped() &&
+      this.#now() < Math.min(this.#pollDeadline, this.#tradeAuthorizationDeadline);
+  }
+
+  #assertLiveWrite(revision, intent) {
+    if (!this.#canTrade(revision))
+      throw new TradeBlocked('tradeNotAuthorized', 'Не подтверждён действующий торговый допуск для этой ревизии.');
+    if (this.#operationTask || this.#manualScopes.some((scope) => sameScope(scope, intent)) ||
+        this.#operations.some(({ type, scope }) => (type !== 'preview' && intent.action === 'open') || sameScope(scope, intent)))
+      throw new TradeBlocked('entryPaused', 'Ручное управление или операция пользователя временно блокирует действие агента.');
+    if (intent.action === 'open' && (!this.#entryWindowOpen() || !this.#control.command.enabled || this.#control.globalPause.paused || this.#now() >= this.#leaseDeadline))
+      throw new TradeBlocked('entryPaused', 'Новые входы на паузе или срок разрешения на вход истёк.');
+  }
+
+  #currentRisk(revision) {
+    const state = this.#riskState;
+    const age = this.#now() - state?.observedAt;
+    return state?.revision === revision && age >= 0 && age <= RISK_AGE_MS ? state : undefined;
+  }
+
+  #assess(config, account) {
+    return assessPositionRisk({ config, account, agentId: this.#agentId, nowMs: this.#wallNow(), manualScopes: this.#manualScopes });
+  }
+
+  superviseRisk() {
+    const revision = this.#control?.revision;
+    if (this.#riskTask || !this.#adapter.enforceRisk || !revision || !this.#canTrade(revision) || this.#operationTask) return this.#riskTask;
+    this.#riskTask = this.#superviseRisk(revision).catch(() => {
+      this.#riskState = undefined;
+      this.#log('Cozy position risk check failed');
+    }).finally(() => { this.#riskTask = undefined; });
+    return this.#riskTask;
+  }
+
+  async #readRuntimeConfig(revision) {
+    if (this.#riskConfig?.revision === revision) return this.#riskConfig.config;
+    const current = await this.#request('/runtime-config');
+    if (this.#closed || this.#stopped() || this.#control?.revision !== revision || current?.agentId !== this.#agentId ||
+        current.revision !== revision || current.config?.mode !== 'trade') return;
+    this.#riskConfig = { revision, config: current.config };
+    return current.config;
+  }
+
+  async #superviseRisk(revision) {
+    const config = await this.#readRuntimeConfig(revision);
+    if (!config || !this.#canTrade(revision)) return;
+    const broker = this.#adapter.broker;
+    if (!readPositionRiskLimits(config) || broker?.environment !== config.environment || typeof broker.snapshot !== 'function') {
+      this.#riskState = undefined;
+      return;
+    }
+    const observedAt = this.#now();
+    const accountAsOfMs = this.#wallNow();
+    const account = await broker.snapshot({ config });
+    if (!this.#canTrade(revision)) return;
+    const assessment = this.#assess(config, account);
+    this.#riskState = { revision, observedAt, accountAsOfMs, account, ...assessment };
+    if (!assessment.exits.length) return;
+    this.#decisionTask?.controller?.abort();
+    // Let operator interventions take precedence for the same scope. The next
+    // poll may attest a still-open remainder after a partial IOC.
+    const queue = assessment.exits.filter((candidate) => !this.#operations.some(({ scope }) => sameScope(scope, candidate)));
+    const last = queue.findIndex((candidate) => sameScope(candidate, this.#lastRiskExitScope));
+    const exit = queue[(last + 1) % queue.length];
+    if (!exit || this.#operationTask || this.#now() - observedAt > RISK_AGE_MS) return;
+    const { symbol, positionIdx, reason } = exit;
+    this.#lastRiskExitScope = { symbol, positionIdx };
+    const id = randomUUID();
+    const intent = { action: 'close', symbol, positionIdx, reduceOnly: true };
+    const onTiming = this.#beginTradeTiming(revision, id, symbol, 'close');
+    // The broker journals the intent durably. A slow Cozy journal must not
+    // postpone dispatching an authorized protective exit.
+    const explanation = reason === 'riskLossLimit' ? `Защитный выход — достигнут лимит убытка ${config.limits.maxLossUsdt} USDT.`
+      : `Защитный выход — достигнуто максимальное время удержания ${config.limits.maxHoldSeconds} с.`;
+    const recorded = this.#journal(revision, { id, kind: 'decision', status: 'close', symbol, reason, explanation }).catch(() => {});
+    try {
+      this.#assertLiveWrite(revision, intent);
+      const prepared = await broker.snapshot({ config, scope: { symbol, positionIdx } });
+      const authorize = (current = prepared) => {
+        this.#assertLiveWrite(revision, intent);
+        authorizeAccount(current, config, intent, this.#agentId);
+        if (!this.#assess(config, current).exits.some((row) => sameScope(row, intent))) throw new TradeBlocked('riskDataUnavailable');
+      };
+      authorize();
+      await broker.submit({ intent, config, decisionId: id, authorize, ...(onTiming && { onTiming }),
+        report: async (result) => { await recorded; await this.#recordTrade(revision, id, symbol, result); } });
+    } catch (error) { await recorded; await this.#recordTradeFailure(revision, id, symbol, error); }
+    finally { await recorded; }
+  }
+
+  async #exactMarket(revision, source, symbol) {
+    const query = new URLSearchParams({ symbol });
+    if (source.name !== undefined) query.set('screener', source.name);
+    const result = await this.#request(`/context?${query}`);
+    if (result.agentId !== this.#agentId || result.revision !== revision || this.#control?.revision !== revision) return;
+    const [{ market }] = marketScopes(result, source.name);
+    const rows = market.rows.filter((row) => row.symbol === symbol);
+    if (rows.length === 1) return { market, row: rows[0] };
+  }
+
+  #sampleMarket(revision) {
+    if (this.#sampleTask?.revision === revision) return this.#sampleTask.task;
+    const task = this.#loadMarketSample(revision).finally(() => {
+      if (this.#sampleTask?.task === task) this.#sampleTask = undefined;
+    });
+    this.#sampleTask = { task, revision };
+    return task;
+  }
+
+  async #loadMarketSample(revision) {
+    const requestedAt = this.#now();
+    let context;
+    if (this.#adapter.fullScreener === true) {
+      const config = await this.#readRuntimeConfig(revision);
+      if (!config) return;
+      context = await collectDynamicsMarket({ agentId: this.#agentId, revision, config, readPage: ({ screener, offset, limit }) => {
+        const query = new URLSearchParams({ offset, limit });
+        if (screener !== undefined) query.set('screener', screener);
+        return this.#request(`/context?${query}`);
+      } });
+    } else context = await this.#request('/context');
+    if (this.#closed || context.agentId !== this.#agentId || context.revision !== revision || this.#control.revision !== revision ||
+        context.config?.mode !== 'trade' || this.#stopped()) return;
+    const scopes = marketScopes(context);
+    const originalCandidates = new Set(scopes.flatMap((source) => source.market.rows.map(({ symbol }) => symbolSourceKey(source, symbol))));
+    const interval = context.config.checkIntervalSeconds;
+    if (Number.isSafeInteger(interval) && interval >= 1 && interval <= 3_600) this.#decisionInterval = interval * 1_000;
+    const account = this.#currentRisk(revision)?.account;
+    if (this.#adapter.fullScreener !== true && account?.ready && Array.isArray(account.positions)) {
+      const source = scopes[0];
+      const missing = [...new Set(account.positions.filter((row) => row.ownerAgentId === this.#agentId && hasScope(row) &&
+        !originalCandidates.has(symbolSourceKey(source, row.symbol))).map(({ symbol }) => symbol))].slice(0, 4);
+      const extra = await Promise.allSettled(missing.map((symbol) => this.#exactMarket(revision, source, symbol)));
+      for (const result of extra) {
+        if (result.status !== 'fulfilled' || !result.value) continue;
+        const { row, market } = result.value;
+        // Keep per-row sources. Do not mix in a row from an older/stale market-wide snapshot.
+        if (market.snapshotStatus === 'fresh' && market.asOfMs >= source.market.asOfMs) source.market.rows.push(row);
+      }
+    }
+    if (this.#closed || this.#control.revision !== revision || this.#stopped()) return;
+    this.#adapter.sample?.({ context, account, nowMs: this.#wallNow() });
+    const sample = { context, scopes, account, originalCandidates, requestedAt, revision };
+    this.#sample = sample;
+    return sample;
+  }
+
+  async #liveCycle(revision, signal, cancellation) {
+    if (this.#stopped()) return;
+    const recent = this.#sample;
+    const accountRuleExits = this.#adapter.accountRuleExits === true;
+    let sample;
+    try { sample = this.#now() < this.#marketRetryUntil ? undefined :
+      recent?.revision === revision && this.#now() - recent.requestedAt < 1_000 ? recent : await this.#sampleMarket(revision); }
+    catch (error) { if (!accountRuleExits) throw error; }
+    if (signal.aborted || !this.#entryWindowOpen()) return;
+    const config = sample?.context.config ?? (accountRuleExits && this.#riskConfig?.revision === revision ? this.#riskConfig.config : undefined);
+    if (!config) return;
+    const context = sample?.context ?? { agentId: this.#agentId, revision, config };
+    const risk = this.#currentRisk(revision);
+    const account = risk?.account ?? (accountRuleExits ? undefined : sample?.account);
+    const entryAuthorized = Boolean(sample) && this.#adapter.enforceRisk === true && readPositionRiskLimits(config) !== undefined &&
+      risk?.canOpen === true && this.#canTrade(revision) &&
+      this.#now() < this.#leaseDeadline && this.#control.command.enabled && !this.#control.globalPause.paused;
+    const slotLimit = entryAuthorized && accountRuleExits && this.#adapter.fullScreener === true ?
+      entrySlotReason(account, config, this.#agentId) : undefined;
+    const entriesAllowed = entryAuthorized && slotLimit === undefined;
+    let proposal, modelStartedAt, modelTotalTokens;
+    try { proposal = await this.#adapter.decide({ purpose: 'live', context, account, accountAsOfMs: risk?.accountAsOfMs,
+      manualScopes: this.#manualScopes, signal, entriesAllowed,
+      onModelStart: () => { modelStartedAt ??= this.#now(); },
+      onModelUsage: (count) => {
+        if (Number.isSafeInteger(count) && count >= (modelTotalTokens ?? 0) && count <= 10_000_000) modelTotalTokens = count;
+      },
+    }); }
+    catch (error) { if (!signal.aborted) throw error; }
+    const elapsed = Math.round(this.#now() - modelStartedAt);
+    const modelTelemetry = {
+      ...(Number.isSafeInteger(elapsed) && elapsed >= 0 && elapsed <= 3_600_000 && { modelDurationMs: elapsed }),
+      ...(modelTotalTokens !== undefined && { modelTotalTokens }),
+    };
+    if (this.#closed || !this.#entryWindowOpen() || this.#control.revision !== revision || this.#stopped()) return;
+    if (signal.aborted) {
+      // The combined signal keeps the first abort reason even if a control change later cancels this turn.
+      if (signal.reason?.name === 'TimeoutError' && !cancellation.aborted) {
+        await this.#journal(revision, {
+          kind: 'decision', status: 'wait', reason: 'strategy', explanation: 'Модель не ответила за отведённое время.',
+          ...modelTelemetry,
+        });
+      }
+      return;
+    }
+    if (!['wait', 'hold', 'close', 'open'].includes(proposal?.action)) return;
+    const { action, symbol, direction, screener, setup } = proposal;
+    const reason = journalExplanation(proposal.reason);
+    const explanation = slotLimit && (action === 'wait' || action === 'hold') ?
+      [reason?.slice(0, 499 - slotLimit.length).trimEnd(), slotLimit].filter(Boolean).join(' ') : reason;
+    const id = randomUUID();
+    const onTiming = ['open', 'close'].includes(action) && SYMBOL.test(symbol ?? '') ?
+      this.#beginTradeTiming(revision, id, symbol, action) : undefined;
+    await this.#journal(revision, {
+      id, kind: 'decision', status: action, symbol: SYMBOL.test(symbol ?? '') ? symbol : undefined, reason: 'strategy',
+      explanation: journalExplanation(explanation),
+      ...modelTelemetry,
+    });
+    if (!['open', 'close'].includes(action) || !SYMBOL.test(symbol ?? '') || !['long', 'short'].includes(direction)) return;
+    const broker = this.#adapter.broker;
+    const desiredSide = direction === 'long' ? 'Buy' : 'Sell';
+    const accountExit = accountRuleExits && action === 'close' && Array.isArray(proposal.requiredMetrics) &&
+      proposal.requiredMetrics.length === 0;
+    try {
+      if (!this.#adapter.enforceRisk || !readPositionRiskLimits(config) || broker?.environment !== config.environment)
+        throw new TradeBlocked('riskDataUnavailable', 'Не подтверждены настройки риск-контроля или среда брокера.');
+      if (action === 'open' && slotLimit) throw new TradeBlocked('limitReached', slotLimit);
+      if (action === 'open' && !entriesAllowed)
+        throw new TradeBlocked('riskDataUnavailable', 'На момент решения рантайм не подтвердил разрешение на новые входы.');
+      if (signal.aborted || !this.#canTrade(revision))
+        throw new TradeBlocked('tradeNotAuthorized', 'Торговый допуск для этого решения больше не действует.');
+      const entryPriceDeltaPct = action === 'open' ? proposal.entryPriceDeltaPct : undefined;
+      if (entryPriceDeltaPct !== undefined &&
+          (!Number.isFinite(entryPriceDeltaPct) || entryPriceDeltaPct === 0 || Math.abs(entryPriceDeltaPct) > 1e6)) {
+        throw new TradeBlocked('dataStale', 'Не подтверждена исходная амплитуда изменения цены для входа.');
+      }
+      const verifyDecision = () => {
+        let rejection;
+        if (this.#adapter.revalidateDecision?.(proposal, { onRejection: (detail) => { rejection ??= detail; } }) !== true)
+          throw new TradeBlocked('dataStale', rejection ?? 'Cozy не подтвердил данные, на которых основано решение.');
+      };
+      if (accountExit) {
+        if (!hasScope(proposal) || proposal.exposedSide !== desiredSide)
+          throw new TradeBlocked('accountUncertain', 'В решении о закрытии не подтверждены сторона и слот позиции.');
+      } else {
+        const scopes = sample?.scopes ?? [];
+        const source = config.screenerConfigs === undefined && screener === 'Скринер' ? scopes[0] : findScope(scopes, screener);
+        if (!source) throw new TradeBlocked('dataStale', 'Не найдена выборка скринера, на которой основано решение.');
+        if (action === 'open' && !sample.originalCandidates.has(symbolSourceKey(source, symbol)))
+          throw new TradeBlocked('dataStale', 'Тикер отсутствовал в исходной выборке скринера.');
+        verifyDecision();
+      }
+      const verifyPineBeforeSending = action === 'open' && Array.isArray(config.customIndicators) && config.customIndicators.length > 0;
+      const matches = action === 'close' ? account?.positions?.filter((row) => row.ownerAgentId === this.#agentId &&
+        row.symbol === symbol && row.side === desiredSide && (!accountExit || sameScope(row, proposal))) : undefined;
+      let scopeRejection;
+      const scope = action === 'close' ? (matches?.length === 1 ? matches[0] : undefined) :
+        await broker.resolveScope?.({ config, symbol, direction, onRejection: (detail) => { scopeRejection ??= detail; } });
+      if (!hasScope(scope) || scope.symbol !== symbol)
+        throw new TradeBlocked('accountUncertain', scopeRejection ?? (action === 'open'
+          ? 'Не удалось подтвердить режим и нужную сторону позиции по этому тикеру.'
+          : 'Не найдена однозначно подтверждённая позиция агента для закрытия.'));
+      const intent = { action, symbol, positionIdx: scope.positionIdx,
+      ...(action === 'open' ? { side: desiredSide, notionalUsdt: config.limits.entryNotionalUsdt,
+        ...(entryPriceDeltaPct !== undefined && { entryPriceDeltaPct }),
+        ...(['continuation', 'reversal'].includes(setup) && { entrySetup: setup }) } : {
+        reduceOnly: true, ...(accountExit && proposal.profitExit !== undefined && { profitExit: proposal.profitExit }),
+      }) };
+      this.#assertLiveWrite(revision, intent);
+      const preparedAtMs = this.#wallNow();
+      const prepared = await broker.snapshot({ config, scope: { symbol, positionIdx: scope.positionIdx } });
+      let submissionAtMs;
+      // The adapter anchors ordinary market freshness to the model's decision time.
+      // An entry with Pine also requires the retained indicator configuration and candle to be current at submission.
+      const authorize = (current = prepared, planned) => {
+        if (signal.aborted || !this.#entryWindowOpen())
+          throw new TradeBlocked('tradeNotAuthorized', 'Решение отменено или истекло торговое окно.');
+        this.#assertLiveWrite(revision, intent);
+        if (verifyPineBeforeSending) verifyDecision();
+        authorizeAccount(current, config, intent, this.#agentId, planned);
+        if (action === 'open' && (!this.#assess(config, current).canOpen || this.#currentRisk(revision)?.exits.length))
+          throw new TradeBlocked('riskDataUnavailable', 'Риск-контроль не разрешил новый вход при текущем состоянии счёта.');
+        if (action === 'close' && !current.positions.some((row) => sameScope(row, intent) && row.ownerAgentId === this.#agentId && row.side === desiredSide))
+          throw new TradeBlocked('accountUncertain', 'Позиция агента для закрытия больше не подтверждается в снимке счёта.');
+        if (accountExit) {
+          let rejection;
+          // Bybit prepares a new account snapshot for dispatch. Charge its entire queue and request time to freshness.
+          const accountAsOfMs = current === prepared ? preparedAtMs : submissionAtMs;
+          if (this.#adapter.revalidateAccountExit?.(proposal, { account: current, accountAsOfMs, nowMs: this.#wallNow(),
+            manualScopes: this.#manualScopes, onRejection: (detail) => { rejection ??= detail; } }) !== true)
+            throw new TradeBlocked('riskDataUnavailable', rejection ?? 'Cozy не подтвердил условие выхода по актуальным данным позиции.');
+        }
+      };
+      authorize();
+      submissionAtMs = this.#wallNow();
+      await broker.submit({ intent, config, decisionId: id, authorize, ...(onTiming && { onTiming }),
+        report: (result) => this.#recordTrade(revision, id, symbol, result) });
+    } catch (error) { await this.#recordTradeFailure(revision, id, symbol, error); }
+  }
+
+  #beginTradeTiming(revision, decisionId, symbol, action) {
+    if (!this.#logTradeTiming) return;
+    const format = (value) => Number.isSafeInteger(value) && value >= 0 && value <= 8.64e15 ?
+      new Date(value).toISOString() : undefined;
+    const emit = ({ stage, atMs, lastAtMs, orderId, orderLinkId }) => {
+      const bybitClock = stage === 'orderbook' || stage === 'execution';
+      const time = stage === 'execution' && atMs === null ? null : format(atMs);
+      if ((!bybitClock && stage !== 'decision' && stage !== 'submission') || time === undefined) return;
+      const lastTime = stage === 'execution' && atMs !== null && lastAtMs >= atMs ? format(lastAtMs) : undefined;
+      try {
+        this.#log(JSON.stringify({ event: 'trade-timing', agentId: this.#agentId, revision, decisionId, symbol, action,
+          stage, clock: bybitClock ? 'bybit' : 'local', time, lastTime,
+          orderId: validId(orderId, 64), orderLinkId: validId(orderLinkId, 36) }));
+      } catch { /* Diagnostics do not gate trading. */ }
+    };
+    emit({ stage: 'decision', atMs: this.#wallNow() });
+    return emit;
+  }
+
+  async #recordTrade(revision, decisionId, symbol, { status, orderId, orderLinkId, explanation }) {
+    if (!TRADE_STATUSES.includes(status)) throw new Error('Invalid exchange report');
+    const detail = journalExplanation(explanation);
+    const failure = ['rejected', 'uncertain'].includes(status);
+    if (detail && !failure) this.#log(`Bybit ${symbol} ${status}. ${detail}`);
+    await this.#journal(revision, { kind: 'trade', status, symbol, decisionId,
+      orderId: validId(orderId, 64), orderLinkId: validId(orderLinkId, 36),
+      ...(failure && { explanation: detail }) });
+  }
+
+  async #recordTradeFailure(revision, decisionId, symbol, error) {
+    if (error instanceof TradeBlocked) await this.#journal(revision, {
+      kind: 'block', status: 'blocked', symbol, reason: error.message, decisionId, explanation: journalExplanation(error.explanation),
+    });
+    else await this.#recordTrade(revision, decisionId, symbol, { status: 'uncertain',
+      explanation: 'Cozy не получил подтверждённый итог от брокера. Это не подтверждённый отказ Bybit.' });
+  }
+
+  async #cycle(revision) {
+    if (this.#stopped()) return;
+    const requestedAt = this.#now();
+    const context = await this.#request('/context');
+    if (context.agentId !== this.#agentId || context.revision !== revision || this.#control.revision !== revision) return;
+    const { config } = context;
+    const scopes = marketScopes(context);
+    if (Number.isInteger(config.checkIntervalSeconds) && config.checkIntervalSeconds >= 1 && config.checkIntervalSeconds <= 3_600) {
+      this.#decisionInterval = config.checkIntervalSeconds * 1_000;
+      this.#nextDecision = requestedAt + this.#decisionInterval;
+    }
+    const broker = this.#adapter.broker;
+    const account = broker?.environment === config.environment ? await broker.snapshot?.({ config }) : undefined;
+    const bySymbol = new Map();
+    const marketForSymbol = async (symbol, screener) => {
+      if (!SYMBOL.test(symbol)) throw new Error('Invalid Cozy market symbol');
+      const source = findScope(scopes, screener === undefined ? undefined : screenerName.parse(screener));
+      if (!source) throw new Error('Unknown Cozy screener');
+      const query = new URLSearchParams({ symbol });
+      if (source.name !== undefined) query.set('screener', source.name);
+      const startedAt = this.#now();
+      const response = await this.#request(`/context?${query}`);
+      if (response.agentId !== this.#agentId || response.revision !== revision) return undefined;
+      const [{ market }] = marketScopes(response, source.name);
+      bySymbol.set(symbolSourceKey(source, symbol), { market, startedAt });
+      return freshRows(market, this.#now() - startedAt).find((row) => row.symbol === symbol);
+    };
+    const decision = readDecision(await this.#adapter.decide({
+      purpose: 'live', context: structuredClone(context), account: structuredClone(account), marketForSymbol,
+      ...freshInput(scopes, this.#now() - requestedAt),
+      entriesAllowed: this.#control.command.enabled && !this.#control.globalPause.paused &&
+        this.#now() < Math.min(this.#leaseDeadline, this.#tradeAuthorizationDeadline),
+    }));
+    const id = randomUUID();
+    const { action, symbol, positionIdx, screener } = decision;
+    const source = (screener !== undefined || scopes.length === 1) ? findScope(scopes, screener) : undefined;
+    const candidate = source?.market.rows.find((row) => row.symbol === symbol);
+    const additional = source && bySymbol.get(symbolSourceKey(source, symbol));
+    const observations = candidate ? { market: source.market, row: candidate, time: requestedAt } : additional && {
+      market: additional.market,
+      row: additional.market.rows.find((row) => row.symbol === symbol),
+      time: additional.startedAt,
+    };
+    const metrics = new Set(decision.requiredMetrics ?? []);
+    if (action === 'open' && source) {
+      metrics.add('current_price');
+      for (const { metric } of source.config.filters) metrics.add(metric);
+      const sortMetric = source.config.sort?.metric;
+      if (sortMetric && sortMetric !== 'symbol') metrics.add(sortMetric);
+    }
+    const observedAt = observations?.market.asOfMs;
+    await this.#journal(revision, {
+      id, kind: 'decision', status: action, symbol, reason: 'strategy',
+      explanation: journalExplanation(decision.reason),
+      ...(Number.isFinite(observedAt) && observedAt <= this.#wallNow() ? { observedAt: new Date(observedAt).toISOString() } : {}),
+    });
+    if (!['open', 'reduce', 'close'].includes(action) || config.mode !== 'trade') return;
+    let preparedAccount;
+    const authorize = (currentAccount = preparedAccount, planned) => {
+      const now = this.#now();
+      if (this.#closed || this.#control.revision !== revision || this.#stopped() ||
+          this.#manualScopes.some((scope) => sameScope(scope, decision)) ||
+          this.#operations.some(({ type, scope }) => (type !== 'preview' && action === 'open') || sameScope(scope, decision)) ||
+          (action === 'open' && (!this.#entryWindowOpen() || !this.#control.command.enabled || this.#control.globalPause.paused)))
+        throw new TradeBlocked('entryPaused');
+      if (now >= this.#tradeAuthorizationDeadline) throw new TradeBlocked('tradeNotAuthorized');
+      if (now >= this.#pollDeadline) throw new TradeBlocked('entryPaused');
+      if (action === 'open' && now >= this.#leaseDeadline) throw new TradeBlocked('entryPaused');
+      authorizeAccount(currentAccount, config, decision, this.#agentId, planned);
+      if (action === 'open' && this.#adapter.enforceRisk && !this.#assess(config, currentAccount).canOpen)
+        throw new TradeBlocked('riskDataUnavailable');
+      if (!source || (action === 'open' && !candidate) || [...metrics].some((metric) => !observations?.row ||
+          freshObservation(observations.market, observations.row, metric, this.#now() - observations.time) === undefined))
+        throw new TradeBlocked('dataStale');
+    };
+    const report = (result) => this.#recordTrade(revision, id, symbol, result);
+    try {
+      if (broker?.environment !== config.environment || typeof broker.submit !== 'function' || typeof broker.snapshot !== 'function')
+        throw new TradeBlocked('accountUncertain');
+      preparedAccount = await broker.snapshot({ config, scope: { symbol, positionIdx } });
+      authorize();
+      await broker.submit({ intent: {
+        action, symbol, positionIdx,
+        ...(action === 'open' ? { side: decision.side, notionalUsdt: config.limits.entryNotionalUsdt } : { reduceOnly: true }),
+      }, config, decisionId: id, authorize, report });
+    } catch (error) {
+      await this.#recordTradeFailure(revision, id, symbol, error);
+    }
+  }
+
+  #stopped() {
+    return this.#control.command.stopped === true || this.#operations.some(({ type }) => type === 'stop') ||
+      (this.#stop && (!this.#control.command.enabled || this.#control.command.version <= this.#stop.version));
+  }
+
+  processOperations() {
+    if (this.#closed || this.#operationTask || (this.#decisionTask && !this.#adapter.liveDecisions) || !this.#operationQueue.length) return this.#operationTask;
+    const operations = this.#operationQueue;
+    this.#operationQueue = [];
+    this.#operationTask = this.#processOperations(operations, this.#controlAuthority)
+      .catch(() => this.#log('Cozy operation processing failed'))
+      .finally(() => { this.#operationTask = undefined; });
+    return this.#operationTask;
+  }
+
+  async #processOperations(operations, authority) {
+    for (const operation of operations) {
+      if (this.#closed || authority !== this.#controlAuthority || this.#now() >= this.#pollDeadline) return;
+      try {
+        await this.#processOperation(operation, authority);
+      } catch {
+        this.#log('Cozy operation result could not be recorded');
+        return;
+      }
+    }
+  }
+
+  async #processOperation(operation, authority) {
+    const { id, status, type } = operation;
+    const preview = type === 'preview';
+    const path = `/operations/${id}/result`;
+    let record = await this.#store.load(id);
+    if (preview && record?.status === 'uncertain') record = undefined;
+    if (!preview && status === 'uncertain' && !['completed', 'failed'].includes(record?.status)) {
+      const broker = this.#adapter.broker;
+      if (!broker?.reconcileOperation || !Number.isInteger(operation.revision)) return;
+      const config = await this.#interventionConfig(operation);
+      if (broker.environment !== config.environment) return;
+      const outcome = await broker.reconcileOperation({
+        operation: structuredClone(operation), config, previousResult: record?.result ?? operation.result,
+      });
+      if (!['completed', 'failed'].includes(outcome?.status)) return;
+      const { status: outcomeStatus, reason, orders, positions } = outcome;
+      record = operationState(outcomeStatus, shortText(reason), { orders, positions });
+      await this.#store.save(id, record);
+    }
+    if (!preview && (record?.phase === 'started' || (!record && status !== 'pending'))) {
+      record = operationState('uncertain', 'An earlier attempt needs exchange reconciliation');
+      await this.#store.save(id, record);
+    }
+    if (record?.phase !== 'final') {
+      if (!record) await this.#store.save(id, { phase: 'accepting' });
+      if (status === 'pending') {
+        const { operation: accepted } = await this.#request(path, { runId: this.#store.runId, status: 'acknowledged' });
+        if (accepted?.id !== id || !(accepted.status === 'acknowledged' || (preview && accepted.status === 'uncertain'))) return;
+      }
+      await this.#store.save(id, { phase: 'started' });
+      try {
+        record = await this.#perform(operation, authority);
+      } catch (error) {
+        record = error instanceof TradeBlocked || preview
+          ? operationState('failed', error instanceof TradeBlocked ? error.message : 'Preview could not be produced')
+          : operationState('uncertain', 'Broker intervention requires reconciliation');
+      }
+      await this.#store.save(id, record);
+    }
+    await this.#request(path, { runId: this.#store.runId, status: record.status, result: record.result });
+  }
+
+  async #perform(operation, authority) {
+    const { id, type, scope } = operation;
+    if (type === 'preview') {
+      const startedAt = this.#now();
+      const response = await this.#request(`/operations/${id}/context?runId=${this.#store.runId}`);
+      if (response.agentId !== this.#agentId || response.revision !== operation.revision) throw new Error('Invalid preview context');
+      const context = { ...response, config: { ...response.config, mode: 'observe' } };
+      const proposal = await this.#adapter.decide({
+        purpose: 'preview', context, entriesAllowed: false,
+        ...freshInput(marketScopes(context), this.#now() - startedAt),
+      });
+      const { action, symbol, reason } = readDecision(this.#adapter.liveDecisions && ['wait', 'hold'].includes(proposal?.action)
+        ? { action: proposal.action, symbol: proposal.symbol ?? undefined, reason: proposal.reason } : proposal);
+      return operationState('completed', undefined, { decision: { action, symbol, reason: shortText(reason) } });
+    }
+    const broker = this.#adapter.broker;
+    const authorize = () => {
+      if (this.#closed || authority !== this.#controlAuthority || this.#now() >= this.#pollDeadline ||
+          !this.#operations.some((current) => current.id === id))
+        throw new TradeBlocked('Operator permission is no longer current');
+    };
+    authorize();
+    if (type === 'stop') {
+      const version = this.#control.command.version;
+      await this.#store.saveStop(version);
+      this.#stop = { version };
+      if (!broker?.stop || operation.revision == null) return operationState('completed', 'Decision scheduling stopped');
+    }
+    if (type === 'cancelEntries') {
+      const config = await this.#interventionConfig(operation);
+      if (config.mode !== 'trade' || broker?.environment !== config.environment || typeof broker.cancelEntry !== 'function')
+        throw new TradeBlocked('Trading broker is unavailable for this environment');
+      const account = await broker.snapshot({ config });
+      if (!account?.ready || account.environment !== config.environment || !Array.isArray(account.orders))
+        throw new TradeBlocked('Account state needs reconciliation');
+      const entries = account.orders.filter((order) => order.ownerAgentId === this.#agentId && order.intent === 'entry' &&
+        order.reduceOnly === false && order.open === true && SYMBOL.test(order.symbol) &&
+        (validId(order.orderId, 64) || validId(order.orderLinkId, 36)));
+      if (entries.length > 100) throw new TradeBlocked('Too many working entries for one operation');
+      const orders = [];
+      let uncertain = false;
+      for (const order of entries) {
+        let outcome;
+        try {
+          authorize();
+          outcome = await broker.cancelEntry({ order: structuredClone(order), operationId: id, config, authorize });
+          if (!outcome || !/^[A-Za-z0-9_-]{1,40}$/.test(outcome.status)) throw new Error('Invalid cancellation outcome');
+          uncertain ||= !['cancelled', 'filled'].includes(outcome.status);
+        } catch {
+          uncertain = true;
+          outcome = { status: 'uncertain' };
+        }
+        orders.push({
+          symbol: order.symbol, orderId: validId(order.orderId, 64), orderLinkId: validId(order.orderLinkId, 36),
+          status: outcome.status, filledQuantity: outcome.filledQuantity,
+        });
+      }
+      return operationState(uncertain ? 'uncertain' : 'completed', undefined, { orders });
+    }
+    if (typeof broker?.[type] !== 'function') throw new TradeBlocked('Broker does not support this operation');
+    const config = await this.#interventionConfig(operation);
+    if (broker.environment !== config.environment) throw new TradeBlocked('Broker environment differs from agent configuration');
+    authorize();
+    let outcome;
+    try {
+      outcome = await broker[type]({ operationId: id, config, scope, authorize });
+    } catch {
+      return operationState('uncertain', 'Broker intervention requires reconciliation');
+    }
+    const { status, reason, orders, positions } = outcome ?? {};
+    if (!['completed', 'failed', 'uncertain'].includes(status)) throw new Error('Invalid intervention outcome');
+    return operationState(status, shortText(reason), { orders, positions });
+  }
+
+  async #interventionConfig(operation) {
+    if (!Number.isInteger(operation.revision)) throw new TradeBlocked('This operation has no published configuration');
+    const context = await this.#request(`/operations/${operation.id}/context?runId=${this.#store.runId}`);
+    if (context.agentId !== this.#agentId || context.revision !== operation.revision)
+      throw new TradeBlocked('The operation configuration did not match its published revision');
+    return context.config;
+  }
+
+  async #journal(revision, event) {
+    try {
+      await this.#request('/journal', { runId: this.#store.runId, events: [{
+        id: randomUUID(), occurredAt: new Date(this.#wallNow()).toISOString(), revision, ...event,
+      }] });
+    } catch {
+      this.#log('Cozy journal event was not delivered');
+    }
+  }
+}
+
+function validId(value, maxLength) {
+  return typeof value === 'string' && value.length <= maxLength && ORDER_ID.test(value) ? value : undefined;
+}
