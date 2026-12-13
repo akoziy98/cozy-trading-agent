@@ -82,6 +82,20 @@ test('pins read-only candle history before the aligned close and returns bars in
   assert.deepEqual(result.gaps, []);
 });
 
+test('reads 4h and daily history at aligned UTC boundaries', async () => {
+  for (const [timeframe, duration] of [['4h', 14_400_000], ['1d', 86_400_000]]) {
+    const end = Math.floor(frameAsOfMs / duration) * duration;
+    const start = end - duration;
+    const run = createCozyMarketTools({ origin, frameAsOfMs, scopes, fetchImpl: async (target) => {
+      assert.deepEqual(Object.fromEntries(new URL(target).searchParams), { symbol, timeframe, limit: '1', before: String(end) });
+      return Response.json({ timeframe, start, end, candles: { BTCUSDT: [{ ...candle(start), event_time: end }] } });
+    } });
+    const result = await run('cozy_closed_candles', { screener, symbol, timeframe, limit: 1 });
+    assert.equal(result.status, 'ready', timeframe);
+    assert.equal(result.candles[0].openTimeMs, start);
+  }
+});
+
 test('exposes gaps without including unclosed observations, late corrections or future bars', async () => {
   const confirmed = { BTCUSDT: [{ start: before - 3 * step, end: before - 2 * step }] };
   const run = createCozyMarketTools({ origin, frameAsOfMs, scopes, fetchImpl: async () => Response.json(page([

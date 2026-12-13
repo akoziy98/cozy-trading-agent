@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { intervals, requestSchema, resolveWorkspaceIndicator, screenerKey } from './config.mjs';
+import { candleSnapshotLimit } from './candles.mjs';
 
 const MAX_CACHE = 256;
 const MAX_CONCURRENT_ROWS = 4;
@@ -63,20 +64,21 @@ export function createPineService({ config, candleSource, engine, workspaceCatal
     if (!original.historyComplete) return { status: 'insufficient-history' };
     const { timeframe } = indicator.column;
     const { key } = original;
-    const candles = original.candles.slice(-500);
+    const candles = original.candles.slice(-candleSnapshotLimit(timeframe));
     const candle = candles.at(-1);
     if (key?.symbol !== symbol || key?.timeframe !== timeframe || !original.liveCurrent ||
         (candleSource.isSnapshotCurrent && !candleSource.isSnapshotCurrent(original)) ||
         !current(candle, timeframe, now())) return { status: 'stale' };
     const result = await evaluate(indicator, { key, candles, historyComplete: true });
     if (result?.status !== 'ready') return { status: engineStatuses.has(result?.status) ? result.status : 'error' };
-    if (result.asOf !== candle.eventTime || !current(candle, timeframe, now())) return { status: 'stale' };
+    const snapshotVersion = candles.reduce((latest, bar) => Math.max(latest, bar.eventTime), candle.eventTime);
+    if (result.asOf !== snapshotVersion || !current(candle, timeframe, now())) return { status: 'stale' };
     const plots = new Map();
     for (const { meta: { id, title }, points } of result.plots ?? []) {
       if (indicator.plotId !== null && id !== indicator.plotId) continue;
       const point = points.at(-1);
       const reading = point?.time === candle.openTime && Number.isFinite(point.value)
-        ? { status: 'ready', value: point.value, asOfMs: result.asOf, candleOpenTimeMs: point.time }
+        ? { status: 'ready', value: point.value, asOfMs: candle.eventTime, candleOpenTimeMs: point.time }
         : { status: 'insufficient-history' };
       plots.set(id, { title, reading });
     }

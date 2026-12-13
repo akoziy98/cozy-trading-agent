@@ -230,6 +230,19 @@ test('rejects invalid screener periods before sending the observation selection'
   assert.equal(calls, 0);
 });
 
+test('passes independent 4h and daily price windows to the observation model', async () => {
+  let observed;
+  const adapter = createModelObserver({ ...options, fetchImpl: (_, request) => {
+    observed = JSON.parse(JSON.parse(request.body).messages[1].content).selection;
+    return reply(serializedDecision(hold));
+  } });
+  for (const fields of [{ timeframe: 240, rollingPeriod: 240 }, { timeframe: 1440, rollingPeriod: 1440 }]) {
+    assert.deepEqual(await adapter.decide(inputWithSelection(fields)), hold);
+    assert.equal(observed.timeframe, fields.timeframe);
+    assert.equal(observed.rollingPeriod, fields.rollingPeriod);
+  }
+});
+
 test('blocks trade mode and allows only preview or observation to call the model', async () => {
   let calls = 0;
   const proposal = {

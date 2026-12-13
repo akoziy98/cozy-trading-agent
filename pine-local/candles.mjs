@@ -1,5 +1,9 @@
 // Same public candle contract as frontend-app/src/modules/Candles/candle-api.ts.
-export const candleDurations = Object.freeze({ '1m': 60_000, '5m': 300_000, '15m': 900_000, '30m': 1_800_000, '1h': 3_600_000 });
+export const candleDurations = Object.freeze({
+  '1m': 60_000, '5m': 300_000, '15m': 900_000, '30m': 1_800_000, '1h': 3_600_000,
+  '4h': 14_400_000, '1d': 86_400_000,
+});
+export const candleSnapshotLimit = timeframe => timeframe === '4h' || timeframe === '1d' ? 501 : 500;
 const MAX_HISTORY_BYTES = 640 * 1024;
 const MAX_FRAME_BYTES = 5 * 1024 * 1024;
 const MAX_RECONNECT_MS = 30_000;

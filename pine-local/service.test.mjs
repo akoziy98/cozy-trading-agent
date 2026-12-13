@@ -58,6 +58,42 @@ function transport() {
 
 const cell = (result) => result.screeners[0].rows[0].indicators.f7;
 
+test('retains 500 closed candles plus the current candle when running 4h or daily indicators', async (t) => {
+  for (const [timeframe, duration] of [['4h', 14_400_000], ['1d', 86_400_000]]) {
+    const { config } = await fixture(t, { indicators: [{ id: 'f7', name: 'F7', timeframe, plotId: 'regime', sourceFile: 'test.pine' }] });
+    const currentOpen = Math.floor(now / duration) * duration;
+    const candles = Array.from({ length: 501 }, (_, index) => {
+      const openTime = currentOpen - (500 - index) * duration;
+      return { openTime, closeTime: openTime + duration, eventTime: index === 500 ? now : openTime + duration,
+        isClosed: index < 500, open: 100, close: 100, high: 100, low: 100, volume: 0 };
+    });
+    const service = createPineService({ config, now: () => now, candleSource: { async snapshot({ symbol }) {
+      return { key: { symbol, timeframe }, candles, historyComplete: true, liveConnected: true, liveCurrent: true };
+    } }, engine: { async evaluate({ snapshot }) {
+      assert.deepEqual(snapshot.candles, candles);
+      return { status: 'ready', asOf: now, plots: [{ meta: { id: 'regime' }, points: [{ time: currentOpen, value: 1 }] }] };
+    } } });
+    assert.equal(cell(await service.read(request())).value, 1, timeframe);
+  }
+});
+
+test('a later history correction keeps the actual forming candle timestamp on the ready result', async (t) => {
+  const { config } = await fixture(t);
+  const provider = transport();
+  const baseSnapshot = provider.candleSource.snapshot;
+  provider.candleSource.snapshot = async (input) => {
+    const snapshot = await baseSnapshot(input);
+    const current = snapshot.candles[0];
+    return { ...snapshot, candles: [{ ...current, openTime: openTime - 300_000, closeTime: openTime,
+      eventTime: now, isClosed: true }, current] };
+  };
+  provider.resultTime(now);
+  const service = createPineService({ config, ...provider, now: () => now });
+  assert.deepEqual(cell(await service.read(request())), {
+    status: 'ready', value: 0, asOfMs: now - 1_000, candleOpenTimeMs: openTime,
+  });
+});
+
 const WORKSPACE = 'b0000000-0000-4000-8000-000000000001';
 const INDICATOR = 'saved-f7';
 const workspaceBinding = { id: 'f7', workspaceId: WORKSPACE, indicatorId: INDICATOR, plotId: 'regime' };

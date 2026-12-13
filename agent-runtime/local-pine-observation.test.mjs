@@ -93,6 +93,22 @@ test('a previously ready Pine result becomes stale when a new current candle ope
   assert.equal(cell.value, undefined);
 });
 
+test('observation and trading projections include fresh 4h and daily Pine results', () => {
+  const nowMs = 1_767_225_600_200;
+  for (const [timeframe, width] of [['4h', 14_400_000], ['1d', 86_400_000]]) {
+    const name = 'Balance';
+    const input = { watchlist: [], screeners: [{ name, rows: [{ symbol: 'BTCUSDT' }] }] };
+    attachLocalPine(input, {
+      screeners: [{ name, symbols: ['BTCUSDT'] }],
+      response: { screeners: [{ name, selectionComplete: true, columns: [{ id: 'balance', name, timeframe }],
+        rows: [{ symbol: 'BTCUSDT', indicators: { balance: { status: 'ready', value: 0.6, asOfMs: nowMs,
+          candleOpenTimeMs: nowMs - nowMs % width } } }],
+      }] },
+    }, 400 * 1024, { nowMs, strategySelection: true });
+    assert.equal(input.pine.screeners[0].rows[0].indicators[0].value, 0.6, timeframe);
+  }
+});
+
 test('saved Pine names up to 200 characters reach the model', (t) => {
   const now = 1_767_225_600_200;
   t.mock.method(Date, 'now', () => now);
