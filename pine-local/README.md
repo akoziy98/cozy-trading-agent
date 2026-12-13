@@ -1,51 +1,46 @@
-# Pine на компьютере пользователя
+# Pine on your computer
 
-Пилот локального Pine добавляет индикаторы из активной стратегии к наблюдателю `run-session-observer.mjs` и торговому рантайму `run.mjs`. Код, параметры и таймфрейм берутся из виджета «Свои индикаторы». Свечи приходят по публичным HTTP и WebSocket Cozy, Pine рассчитывается на компьютере с рантаймом. Модель получает имена, значения, метки времени и статусы. Для решений с Pine журнал Cozy использует фиксированную пометку, чтобы не пересылать вычисленные значения. Браузер можно закрыть, пока компьютер с рантаймом включён. [Открыть Cozy](https://cozy.marketmaking.tech)
+[Русский](README.ru.md)
 
-## Сборка для разработчиков
+The local Pine pilot supplies indicators from the active strategy to the `run-session-observer.mjs` observer and the `run.mjs` trading runtime. It reads the code, parameters, and timeframe from the **My indicators** widget. Candles come from Cozy's public HTTP and WebSocket endpoints, and Pine runs on the computer that hosts the runtime. The model receives indicator names, values, timestamps, and statuses. When Pine is used in a decision, Cozy records a standard journal note so the computed values stay out of the journal. You can close the browser while the computer running the runtime stays on. [Open Cozy](https://cozy.marketmaking.tech)
 
-Публичный репозиторий содержит исходники интеграции. Сборка Pine требует отдельного доступа к `frontend-app/pine-runtime` с той же версией PineTS, что и в терминале. Для стандартного наблюдения и торговли используйте стратегии без локального Pine. [Установка агента](../README.md#установка)
+## Build for development
 
-1. Выполните `npm ci` на Node.js 24 или новее в `cozy-trading-agent` и во внешнем `frontend-app/pine-runtime`. Из `cozy-trading-agent` запустите `npm run pine:build`. Для другого расположения движка передайте `npm run pine:build -- /путь/к/frontend-app/pine-runtime`.
-2. Откройте **ИИ-агенты → Стратегия → Кастомные индикаторы**. Отметьте нужные индикаторы из виджета «Свои индикаторы». Готовые изменения действующей стратегии применяются при автосохранении. Новый агент впервые получает активную ревизию при запуске. В критериях входа и выхода ссылайтесь на названия индикаторов, при необходимости укажите вывод.
-3. Запустите локальное [наблюдение](../references/observation.md#непрерывное-наблюдение-на-mac) или [торговый рантайм](../agent-runtime/README.md#подключение-внешнего-исполнителя) со своим существующим профильным токеном. Выбранные в стратегии индикаторы подключаются автоматически после сборки движка.
+The public repository includes the integration source. Building Pine requires separate access to `frontend-app/pine-runtime` with the same PineTS version as the terminal. Use strategies without local Pine for standard observation and trading. [Install the agent](../README.md#installation)
 
-Обновление сохранённых конфигураций идёт примерно каждые 10 секунд. Pine дополняет тикеры в выборках и сопровождаемые позиции. Торговый вход требует свежих значений всех выбранных выводов по этому тикеру. Пока свечи догружаются или выбранный вывод недоступен, новые входы по такому тикеру ждут данных. Рантайм проверяет защитные выходы независимо.
+1. Run `npm ci` with Node.js 24 or later in both `cozy-trading-agent` and the separate `frontend-app/pine-runtime` checkout. In `cozy-trading-agent`, run `npm run pine:build`. If the engine is elsewhere, pass its path with `npm run pine:build -- /path/to/frontend-app/pine-runtime`.
+2. Open **AI agents → Strategy → Custom indicators** and select the indicators you want from the **My indicators** widget. Autosave applies changes to an active strategy. A new agent receives its first active revision at launch. Refer to indicators by name in your entry and exit criteria, and specify the plot when needed.
+3. Start local [observation](../references/observation.md#continuous-observation-on-mac) or the [trading runtime](../agent-runtime/README.md#connect-an-external-runtime) with your existing profile token. Once the engine is built, the runtime automatically loads the indicators selected in the strategy.
 
-`request.security()` получает свечи того же инструмента Bybit на интервалах
-NLPINFO 1m, 5m, 15m, 30m, 1h, 4h и 1d. При расчёте индикатора на 4h или 1d
-основной ряд содержит до 500 закрытых свечей и текущую.
-Историю и подписки ведёт общий сервис свечей.
-Дочерний Pine-процесс запрашивает у него только данные через ограниченный обмен
-сообщениями. Если вспомогательный ряд исправили или отключили во время расчёта,
-агент не получает прежнее значение как свежее, даже если на основном
-таймфрейме свеча не менялась.
+The runtime refreshes saved configurations about every 10 seconds. Pine adds values for symbols in the screener selections and for managed positions. A trade entry requires fresh values from every selected plot for that symbol. New entries for a symbol wait while candles are loading or a selected plot is unavailable. The runtime checks protective exits independently.
 
-## Ранее настроенный файловый режим наблюдения
+`request.security()` reads candles for the same Bybit instrument on the NLPINFO timeframes `1m`, `5m`, `15m`, `30m`, `1h`, `4h`, and `1d`. When an indicator runs on `4h` or `1d`, the main series includes up to 500 closed candles plus the current candle. The shared candle service handles history and subscriptions. The Pine child process requests candle data through a bounded message interface. If an auxiliary series is corrected or disabled during a calculation, the runtime withholds the stale value even if the candle on the main timeframe stays unchanged.
 
-Стратегии без поля `customIndicators` могут использовать существующий `COZY_PINE_ENDPOINT_FILE`. Когда индикаторы выбраны в стратегии, рантайм читает их из Cozy. При явном снятии всех отметок ручная привязка отключается.
+## Existing file-based observation setup
 
-1. Соберите локальный движок по инструкции выше.
-2. Используйте [`workspace-config.example.json`](workspace-config.example.json) как пример для `.cozy/pine-local.json`. Укажите UUID агента и точное имя его сохранённой выборки. Для единственной безымянной выборки удалите `name` из записи. `workspaceId` можно узнать через `cozy_read_workspace_layouts`, `indicatorId` и выбранные `screenerPlotIds` — через `cozy_list_workspace_pine_indicators`. `plotId` — идентификатор конкретного вывода Pine в сохранённом индикаторе. Если выбраны все выводы (`screenerPlotIds: null`), укажите идентификатор нужного вывода. `id` в локальной привязке — стабильный идентификатор колонки для агента. Таймфрейм, код, имя и входные параметры указывать повторно не нужно. Все пути внутри JSON разрешаются от папки самого файла.
-3. Из корня репозитория запустите `node --env-file=/путь/к/profile.env pine-local/run.mjs`. Используйте приватный `profile.env` с `COZY_API_ORIGIN=https://cozy.marketmaking.tech` и токеном `COZY_MCP_TOKEN` из профиля. Собственная установка может указать origin через то же окружение или поле `origin` в JSON. Оставьте процесс запущенным. Он создаст закрытый файл `.cozy/pine-endpoint.json` с локальным адресом и ключом. Храните этот файл на компьютере. Для штатной остановки воспользуйтесь `Ctrl+C`. Если после аварийного завершения файл остался, удалите его после проверки, что прежний процесс остановлен.
-4. В существующий приватный `profile.env` добавьте `COZY_PINE_ENDPOINT_FILE=/полный/путь/cozy-trading-agent/.cozy/pine-endpoint.json`. Запускайте [наблюдателя обычным способом](../references/observation.md#непрерывное-наблюдение-на-mac). Новый токен Cozy или биржевые ключи для Pine не нужны. Для нескольких агентов добавьте их привязки в один JSON и укажите тот же endpoint-файл их наблюдателям.
+Strategies without a `customIndicators` field can still use an existing `COZY_PINE_ENDPOINT_FILE` configuration. When indicators are selected in the strategy, the runtime reads them from Cozy. Explicitly clearing every selection disables the manual binding.
 
-Процесс примерно каждые 10 секунд проверяет сохранённые конфигурации. Неизменившийся код не скачивается повторно. Изменения в «Свои индикаторы» подхватываются без перезапуска, после сохранения в Cozy. Выключенный вывод не даёт число. Удалённая настройка или потеря доступа помечают выборку неполной и не дают агенту старое число.
+1. Build the local engine as described above.
+2. Use [`workspace-config.example.json`](workspace-config.example.json) as a template for `.cozy/pine-local.json`. Enter the agent UUID and the exact name of its saved screener selection. For a single unnamed selection, omit `name` from the entry. Get `workspaceId` from `cozy_read_workspace_layouts` and retrieve `indicatorId` and the selected `screenerPlotIds` with `cozy_list_workspace_pine_indicators`. The `plotId` identifies a specific Pine plot in a saved indicator. If all plots are selected (`screenerPlotIds: null`), enter the ID of the plot you want. The local binding's `id` is the agent's stable identifier for the column. Cozy supplies the timeframe, source, name, and input parameters. Paths in the JSON file are resolved relative to its directory.
+3. From the repository root, run `node --env-file=/path/to/profile.env pine-local/run.mjs`. Use a private `profile.env` with `COZY_API_ORIGIN=https://cozy.marketmaking.tech` and the `COZY_MCP_TOKEN` from your profile. For a self-hosted installation, set the origin in the same environment file or in the JSON `origin` field. Leave the process running. It creates a private `.cozy/pine-endpoint.json` file with the local address and key. Keep this file on your computer. Use `Ctrl+C` for a normal shutdown. If the file remains after a crash, confirm the previous process has stopped before removing it.
+4. Add `COZY_PINE_ENDPOINT_FILE=/absolute/path/to/cozy-trading-agent/.cozy/pine-endpoint.json` to your existing private `profile.env`. [Start the observer as usual](../references/observation.md#continuous-observation-on-mac). Pine uses your existing Cozy token and needs no exchange credentials. For multiple agents, add their bindings to the same JSON file and configure their observers to use the same endpoint file.
 
-Процесс считает после запроса агента. По умолчанию он обрабатывает до 40 пар «выборка × тикер» за запрос. Наблюдаемые тикеры передаются первыми, именованные выборки обслуживаются по кругу. После общего бюджета расчёта готовые строки возвращаются, догрузка данных продолжается в фоне.
+The process checks saved configurations about every 10 seconds and downloads source code only when it changes. Changes in **My indicators** take effect after they are saved in Cozy, without restarting the process. A disabled plot returns no value. A deleted configuration or loss of access marks the screener selection as incomplete and withholds previous values from the agent.
 
-Файловый режим для разработки остался доступен по [`config.example.json`](config.example.json). Для него код и параметры берутся с диска при старте и `COZY_MCP_TOKEN` не нужен. Если уже настроили файл с `sourceFile`, замените эту запись на привязку к воркспейсу, чтобы включить синхронизацию.
+The process calculates indicators when the agent requests them. By default, it processes up to 40 screener selection and symbol pairs per request. Watchlist symbols go first, and named selections are served in rotation. When the shared computation budget runs out, the process returns completed rows and continues loading data in the background.
 
-## HTTP для локального процесса
+The file-based development mode is still available through [`config.example.json`](config.example.json). It reads source code and parameters from disk at startup and requires no `COZY_MCP_TOKEN`. If your configuration uses `sourceFile`, replace that entry with a workspace binding to enable synchronization.
 
-- `GET /api/agent/v1/agents/profile-config/workspaces/{workspaceId}/pine-indicators` возвращает `{ workspaceId, indicators }`. Это метаданные виджета без исходника Pine, как в профильном MCP.
-- `GET /api/agent/v1/agents/profile-config/workspaces/{workspaceId}/pine-indicators/{indicatorId}` возвращает одну запись `{ workspaceId, indicator }` с исходником и `ETag`. Отправляйте полученный `ETag` в `If-None-Match`. `304` означает, что настройки не изменились и доступ проверен заново.
-- `GET /api/agent/v1/agents/{agentId}/pine-indicators/{workspaceId}/{indicatorId}` использует тот же формат и доступен локальному исполнителю по его токену. Вернётся только индикатор, выбранный в активной ревизии этого алгоритма.
+## HTTP endpoints for the local process
 
-Токен передаётся через `Authorization: Bearer …`. При потере доступа локальный процесс перестаёт выдавать соответствующие значения.
+- `GET /api/agent/v1/agents/profile-config/workspaces/{workspaceId}/pine-indicators` returns `{ workspaceId, indicators }`. This is the same widget metadata exposed by the profile MCP, without the Pine source.
+- `GET /api/agent/v1/agents/profile-config/workspaces/{workspaceId}/pine-indicators/{indicatorId}` returns one `{ workspaceId, indicator }` record with its source and an `ETag`. Send the returned `ETag` in `If-None-Match`. A `304` confirms the configuration is unchanged and access was checked again.
+- `GET /api/agent/v1/agents/{agentId}/pine-indicators/{workspaceId}/{indicatorId}` uses the same format and accepts the local runtime's token. It only returns an indicator selected in that algorithm's active revision.
 
-## Проверки и публикация
+Pass the token via `Authorization: Bearer …`. If access is lost, the local process stops returning the affected values.
 
-- `node --test pine-local/*.test.mjs` проверяет транспорт, условия свежести, ограничения и совместный кеш без счёта или журнала. `COZY_PINE_TEST_ENGINE=1` включает реальный PineTS из соседнего checkout для проверки совпадения с веб-движком на заданных свечах.
-- Только скрипты, которые вы сами выбрали и проверили. Дочерний Node-процесс не получает окружение или токены агента. Ограничения Node уменьшают доступ, но не заменяют полноценную изоляцию недоверенного кода.
-- Пилот проверен на macOS. Локальная конфигурация, ключ и готовый бандл хранятся в `.cozy/` вне Git. Исходники индикаторов рабочего пространства поступают из Cozy. Текущая сборка использует закреплённую версию PineTS. [PineTS v0.14.0](https://github.com/LuxAlgo/PineTS/releases/tag/v0.14.0)
+## Testing and publishing
+
+- `node --test pine-local/*.test.mjs` covers transport, freshness, limits, and shared caching without using an account or journal. Set `COZY_PINE_TEST_ENGINE=1` to use the actual PineTS engine from the neighboring checkout and compare its output with the web engine on a set of candles.
+- Run only scripts you have chosen and reviewed. The Node child process receives neither the parent environment nor agent tokens. Node's restrictions limit access. Untrusted code requires full isolation.
+- The pilot was tested on macOS. Local configuration, the key, and the built bundle live in `.cozy/` outside Git. Workspace indicator sources come from Cozy. The build pins the PineTS version. [PineTS v0.14.0](https://github.com/LuxAlgo/PineTS/releases/tag/v0.14.0)

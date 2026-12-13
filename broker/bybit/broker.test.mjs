@@ -21,6 +21,7 @@ const instrument = { symbol: 'BTCUSDT', status: 'Trading', contractType: 'Linear
   lotSizeFilter: { qtyStep: '0.1', minOrderQty: '0.1', maxOrderQty: '1000', minNotionalValue: '5' } };
 const accountInfo = { unifiedMarginStatus: 5, marginMode: 'REGULAR_MARGIN', isMasterTrader: false };
 const keyInfo = { userID: 456, parentUid: '789', isMaster: false, readOnly: 0, permissions: { ContractTrade: ['Order', 'Position'] } };
+const restingOpen = { ...intent, limitOrder: { price: '9.5', quantity: '2', timeInForce: 'PostOnly' } };
 
 function orderFrom(body, orderStatus = 'Filled', cumExecQty = body.qty) {
   return { ...body, orderId: 'exchange-order', orderStatus, cumExecQty, leavesQty: '0', leavesValue: '0' };
@@ -40,6 +41,7 @@ async function setup(t, overrides = {}) {
   const client = {
     getKeyInfo: async () => keyInfo,
     getAccountInfo: async () => accountInfo,
+    getTradeBehaviour: async () => ({ lpaPerp: true }),
     getPositions: async ({ symbol } = {}) => symbol ? [flat] : [],
     getOpenOrders: async () => [],
     getInstrument: async () => instrument,
@@ -76,6 +78,262 @@ async function setup(t, overrides = {}) {
   return { make, write, events, client, stateDirectory, setRow: (value) => { row = value; }, setClock: (value) => { clock = value; },
     setTickerTime: (value) => { tickerTime = value; } };
 }
+
+async function seedResting(h, { reduceOnly = false, acknowledged = true, timeInForce = 'PostOnly', revision } = {}) {
+  const hash = (value) => createHash('sha256').update(value).digest('hex');
+  const orderLinkId = 'cz' + hash(agentId).slice(0, 10) + hash(decisionId).slice(0, 24);
+  const body = { category: 'linear', symbol: 'BTCUSDT', positionIdx: 1, orderLinkId,
+    side: reduceOnly ? 'Sell' : 'Buy', reduceOnly, orderType: 'Limit', timeInForce, qty: '2', price: '9.5' };
+  const ledger = await openBrokerLedger({ stateDirectory: h.stateDirectory, identity: 'testnet:456:' + agentId });
+  const ref = 'c-' + orderLinkId;
+  await ledger.put({ ref, kind: 'create', symbol: body.symbol, orderLinkId, decisionId, body, preparedAt: 1699999999000,
+    ...(revision !== undefined && { revision }),
+    ...(!reduceOnly && { entrySetup: 'continuation' }) });
+  if (acknowledged) await ledger.noteOrderId(ref, 'exchange-order');
+  await ledger.close();
+  return body;
+}
+
+test('a live resting entry is reserved after restart and its partial fill retains the entry setup', async (t) => {
+  const h = await setup(t);
+  const body = await seedResting(h, { revision: 3 });
+  let live = { ...orderFrom(body, 'New', '0'), leavesQty: '2', leavesValue: '19.0' };
+  h.client.getOpenOrders = async () => [live];
+  h.client.getOrder = async () => live;
+  const broker = await h.make();
+  const first = await broker.snapshot({ config });
+  assert.equal(first.ready, true);
+  assert.equal(first.orders[0].remainingNotionalUsdt, '19');
+  assert.equal(first.orders[0].timeInForce, 'PostOnly');
+  assert.equal(first.orders[0].price, '9.5');
+  assert.equal(first.orders[0].quantity, '2');
+  assert.equal(first.orders[0].decisionId, decisionId);
+  assert.equal(first.orders[0].revision, 3);
+  live = { ...live, orderStatus: 'PartiallyFilled', cumExecQty: '1', leavesQty: '1', leavesValue: '9.5', updatedTime: '1699999999500' };
+  h.client.getPositions = async () => [{ ...position, size: '1', openTime: 1699999999500 }];
+  const partial = await broker.snapshot({ config });
+  assert.equal(partial.ready, true);
+  assert.equal(partial.positions[0].entrySetup, 'continuation');
+  assert.equal(partial.orders[0].remainingNotionalUsdt, '9.5');
+  assert.equal(partial.orders[0].filledQuantity, '1');
+  await broker.close();
+  const restarted = await h.make();
+  assert.equal((await restarted.snapshot({ config })).positions[0].entrySetup, 'continuation');
+  live = { ...live, orderStatus: 'Cancelled' };
+  h.client.getOpenOrders = async () => [];
+  assert.equal((await restarted.snapshot({ config })).positions[0].entrySetup, 'continuation');
+});
+
+test('an acknowledged resting order missing from the account list cannot release risk reservations', async (t) => {
+  const h = await setup(t);
+  const body = await seedResting(h);
+  h.setRow({ ...orderFrom(body, 'New', '0'), leavesQty: '2', leavesValue: '19' });
+  const broker = await h.make();
+  assert.equal((await broker.snapshot({ config })).ready, false);
+  h.client.getOpenOrders = async () => [{ ...orderFrom(body, 'New', '0'), price: '9.4', leavesQty: '2', leavesValue: '18.8' }];
+  assert.equal((await broker.snapshot({ config })).ready, false);
+  h.setRow(orderFrom(body, 'Cancelled', '0'));
+  h.client.getOpenOrders = async () => [];
+  assert.equal((await broker.snapshot({ config })).ready, true);
+});
+
+test('reports resting order transitions after restart and retries delivery without duplicating acknowledged events', async (t) => {
+  const h = await setup(t);
+  const body = await seedResting(h, { acknowledged: false });
+  let live = { ...orderFrom(body, 'PartiallyFilled', '1'), leavesQty: '1', leavesValue: '9.5', updatedTime: '1699999999500' };
+  h.client.getOpenOrders = async () => live.orderStatus === 'PartiallyFilled' ? [live] : [];
+  h.client.getOrder = async () => live;
+  h.client.getPositions = async () => [{ ...position, size: '1', openTime: 1699999999500 }];
+  const initial = await h.make();
+  assert.equal((await initial.snapshot({ config })).ready, true);
+  await initial.close();
+  const broker = await h.make();
+  const reports = [];
+  assert.equal((await broker.snapshot({ config, report: (event) => reports.push(event) })).ready, true);
+  await broker.snapshot({ config, report: (event) => reports.push(event) });
+  assert.deepEqual(reports, [{ decisionId, symbol: 'BTCUSDT', status: 'partial', orderId: 'exchange-order',
+    orderLinkId: body.orderLinkId, filledQuantity: '1' }]);
+  live = { ...live, orderStatus: 'Cancelled' };
+  await broker.snapshot({ config, report: () => { throw new Error('Journal unavailable'); } });
+  await broker.close();
+  const restarted = await h.make();
+  await restarted.snapshot({ config, report: (event) => reports.push(event) });
+  assert.deepEqual(reports.at(-1), { ...reports[0], status: 'cancelled' });
+});
+
+test('a stale open row cannot roll back a durably observed cancellation', async (t) => {
+  const h = await setup(t);
+  const body = await seedResting(h);
+  const ledger = await openBrokerLedger({ stateDirectory: h.stateDirectory, identity: 'testnet:456:' + agentId });
+  // Simulate process exit after persisting the terminal exchange event and before compacting its create record.
+  await ledger.noteOrderEvent('c-' + body.orderLinkId, { status: 'cancelled', filledQuantity: '0' });
+  await ledger.close();
+  const live = { ...orderFrom(body, 'New', '0'), leavesQty: '2', leavesValue: '19' };
+  h.client.getOpenOrders = async () => [live];
+  const broker = await h.make();
+  const reports = [];
+  assert.equal((await broker.snapshot({ config, report: (event) => reports.push(event) })).ready, false);
+  assert.deepEqual(reports.map((event) => event.status), ['cancelled']);
+});
+
+test('cancels the exact journaled resting exit and cannot cancel foreign orders', async (t) => {
+  const h = await setup(t);
+  const body = await seedResting(h, { reduceOnly: true, timeInForce: 'GTC' });
+  const foreign = { ...orderFrom(body, 'New', '0'), orderId: 'foreign-exit', orderLinkId: 'foreign', leavesQty: '2', leavesValue: '19' };
+  let live = { ...orderFrom(body, 'New', '0'), leavesQty: '2', leavesValue: '19' };
+  h.client.getPositions = async () => [position];
+  h.client.getOpenOrders = async () => [foreign, ...(live.orderStatus === 'New' ? [live] : [])];
+  h.client.getOrder = async ({ orderId }) => orderId === 'exchange-order' ? live : foreign;
+  h.client.cancelOrder = async (request, authorize) => {
+    assert.deepEqual(request, { category: 'linear', symbol: 'BTCUSDT', orderId: live.orderId });
+    authorize();
+    live = { ...live, orderStatus: 'Cancelled', leavesQty: '0', leavesValue: '0' };
+    h.events.push('cancel');
+  };
+  const broker = await h.make();
+  const { orders: [manual, order] } = await broker.snapshot({ config });
+  const authorize = () => h.events.push('authorized');
+  assert.equal((await broker.cancelOrder({ config, order: { ...manual, ownerAgentId: agentId }, operationId, authorize })).status, 'uncertain');
+  assert.deepEqual(await broker.cancelOrder({ config, order, operationId, authorize }),
+    { status: 'cancelled', orderId: 'exchange-order', orderLinkId: body.orderLinkId, filledQuantity: '0' });
+  assert.equal((await broker.cancelOrder({ config, order, operationId, authorize })).status, 'cancelled');
+  assert.deepEqual(h.events, ['authorized', 'cancel']);
+});
+
+test('reserves an unaccounted partial fill and still permits cancellation after the position disappears', async (t) => {
+  const h = await setup(t);
+  const body = await seedResting(h);
+  let live = { ...orderFrom(body, 'PartiallyFilled', '1'), leavesQty: '1', leavesValue: '9.5' };
+  h.client.getOpenOrders = async () => live.orderStatus === 'PartiallyFilled' ? [live] : [];
+  h.client.getOrder = async () => live;
+  h.client.cancelOrder = async (_request, authorize) => {
+    authorize();
+    live = { ...live, orderStatus: 'Cancelled' };
+  };
+  const broker = await h.make();
+  const snapshot = await broker.snapshot({ config });
+  assert.equal(snapshot.ready, false);
+  assert.equal(snapshot.ordersReady, true);
+  assert.equal(snapshot.orders[0].remainingNotionalUsdt, '19');
+  assert.equal((await broker.cancelOrder({ config, order: snapshot.orders[0], operationId, authorize: () => true })).status, 'cancelled');
+});
+
+test('a late cancellation confirmation reports both original order and selected cancellation after restart', async (t) => {
+  const h = await setup(t);
+  const body = await seedResting(h, { reduceOnly: true, timeInForce: 'GTC', revision: 7 });
+  let live = { ...orderFrom(body, 'New', '0'), leavesQty: '2', leavesValue: '19' };
+  h.client.getOpenOrders = async () => live.orderStatus === 'New' ? [live] : [];
+  h.client.getOrder = async () => live;
+  h.client.cancelOrder = async (_request, authorize) => {
+    authorize();
+    h.events.push('cancel');
+    throw new Error('Cancel acknowledgement was lost');
+  };
+  const initial = await h.make();
+  const { orders: [order] } = await initial.snapshot({ config });
+  const request = { config, order, operationId, revision: 8, authorize: () => true };
+  assert.equal((await initial.cancelOrder(request)).status, 'uncertain');
+  await initial.close();
+  live = { ...live, orderStatus: 'Cancelled' };
+  const restarted = await h.make();
+  const reports = [];
+  assert.equal((await restarted.snapshot({ config, report: (event) => reports.push(event) })).ready, true);
+  assert.deepEqual(reports.map((event) => [event.decisionId, event.status, event.revision]),
+    [[decisionId, 'cancelled', 7], [operationId, 'cancelled', 8]]);
+  assert.deepEqual(h.events, ['cancel']);
+});
+
+test('a definitive cancellation rejection still reports an order that raced to a terminal fill', async (t) => {
+  const h = await setup(t);
+  const body = await seedResting(h, { reduceOnly: true });
+  let live = { ...orderFrom(body, 'New', '0'), leavesQty: '2', leavesValue: '19' };
+  h.client.getOpenOrders = async () => live.orderStatus === 'New' ? [live] : [];
+  h.client.getOrder = async () => live;
+  h.client.cancelOrder = async (_request, authorize) => {
+    authorize();
+    live = orderFrom(body);
+    throw new BybitRequestError({ retCode: 110017 });
+  };
+  const broker = await h.make();
+  const { orders: [order] } = await broker.snapshot({ config });
+  const outcome = await broker.cancelOrder({ config, order, operationId, revision: 3, authorize: () => true });
+  assert.equal(outcome.status, 'filled');
+  assert.equal(outcome.filledQuantity, '2');
+});
+
+test('reconciles an exchange-reduced resting exit and keeps its authorized price fixed', async (t) => {
+  const h = await setup(t);
+  const body = await seedResting(h, { reduceOnly: true, timeInForce: 'GTC' });
+  let live = { ...orderFrom(body, 'New', '0'), qty: '1', leavesQty: '1', leavesValue: '9.5' };
+  h.client.getOpenOrders = async () => live.orderStatus === 'New' ? [live] : [];
+  h.client.getOrder = async () => live;
+  const broker = await h.make();
+  const snapshot = await broker.snapshot({ config });
+  assert.equal(snapshot.ready, true);
+  assert.equal(snapshot.orders[0].quantity, '1');
+  live = { ...live, price: '9.4' };
+  assert.equal((await broker.snapshot({ config })).ready, false);
+  live = { ...live, price: body.price, orderStatus: 'Filled', cumExecQty: '1' };
+  assert.equal((await broker.snapshot({ config })).ready, true);
+});
+
+test('keeps the approved remaining GTC sell exposure after reconnecting to a smaller exchange estimate', async (t) => {
+  const sell = { ...restingOpen, positionIdx: 2, side: 'Sell', limitOrder: { ...restingOpen.limitOrder, timeInForce: 'GTC' } };
+  const h = await setup(t, {
+    getPositions: async ({ symbol } = {}) => symbol ? [{ ...flat, positionIdx: 2 }] : [],
+  });
+  let live;
+  h.client.placeOrder = async (body, authorize) => {
+    authorize();
+    live = { ...orderFrom(body, 'New', '0'), leavesQty: '2', leavesValue: '19' };
+    return { orderId: live.orderId, orderLinkId: live.orderLinkId };
+  };
+  h.client.getOrder = async () => live;
+  h.client.getOpenOrders = async () => live ? [live] : [];
+  const broker = await h.make();
+  await h.write(broker, { intent: sell, authorize(_snapshot, planned) { assert.equal(planned.entryNotionalUsdt, '20.04'); } });
+  await broker.close();
+  const restarted = await h.make();
+  assert.equal((await restarted.snapshot({ config })).orders[0].remainingNotionalUsdt, '20.04');
+});
+
+test('a protective close confirms cancellation then sizes the IOC from the latest position after a racing fill', async (t) => {
+  const h = await setup(t);
+  const body = await seedResting(h);
+  let live = { ...orderFrom(body, 'PartiallyFilled', '1'), leavesQty: '1', leavesValue: '9.5', updatedTime: '1699999999500' };
+  const closeTransport = h.client.placeOrder;
+  h.client.getPositions = async () => [{ ...position, size: live.cumExecQty, openTime: 1699999999500 }];
+  h.client.getOpenOrders = async () => live.orderStatus === 'PartiallyFilled' ? [live] : [];
+  h.client.getOrder = async ({ orderLinkId }) => orderLinkId === body.orderLinkId ? live : undefined;
+  h.client.cancelOrder = async (_request, authorize) => {
+    authorize();
+    h.events.push('cancel');
+    live = { ...live, orderStatus: 'Filled', cumExecQty: '2', leavesQty: '0', leavesValue: '0' };
+  };
+  h.client.placeOrder = async (request, authorize) => {
+    assert.equal(live.orderStatus, 'Filled');
+    return closeTransport(request, authorize);
+  };
+  const broker = await h.make();
+  await h.write(broker, { decisionId: secondId, protective: true, intent: { action: 'close', symbol: 'BTCUSDT', positionIdx: 1 } });
+  const [submitted] = h.events.filter((event) => event[0] === 'write').map(([, request]) => request);
+  assert.equal(submitted?.timeInForce, 'IOC');
+  assert.equal(submitted.qty, '2');
+  assert.equal(submitted.reduceOnly, true);
+  assert.equal(h.events.filter((event) => event === 'authorize').length, 2);
+});
+
+test('rejects explicit limit dispatch when the account could silently adjust the price', async (t) => {
+  const reports = [];
+  const h = await setup(t, { getTradeBehaviour: async () => ({ lpaPerp: false }) });
+  const broker = await h.make();
+  await h.write(broker, { intent: restingOpen, report: (event) => reports.push(event) });
+  assert.equal(reports[0]?.status, 'rejected');
+  assert.match(reports[0]?.explanation, /цен/u);
+  assert.deepEqual(h.events, []);
+  await h.write(broker, { decisionId: secondId });
+  assert.equal(h.events.filter((event) => event[0] === 'write').length, 1);
+});
 
 test('records the matching-engine quote time, actual dispatch and exact fills without waiting in the order path', async (t) => {
   const observed = [];

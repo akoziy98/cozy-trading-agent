@@ -1,12 +1,14 @@
-# Помощник настройки Cozy Trading
+# Set up Cozy Trading
 
-## Что можно сделать сегодня
+[Русский](setup.ru.md)
 
-Войди в Cozy и открой **«Профиль → ИИ-агент»**. Один токен аккаунта позволяет настроить стратегии и существующие виджеты, читать рынок, запрашивать запуск и остановку алгоритмов. Тот же токен подходит для наблюдения и запуска локального исполнителя. Для ручного выбора алгоритма указывается UUID. Штатный торговый рантайм автоматически выбирает единственный включённый алгоритм. [Открыть Cozy](https://cozy.marketmaking.tech)
+## What you can do
 
-Передай токен аккаунта локальному MCP как `COZY_MCP_TOKEN` в файле `profile.env` вне репозитория с правами `600`. Для публичного Cozy задай `COZY_API_ORIGIN=https://cozy.marketmaking.tech`. Для собственной установки укажи её origin без пути. `COZY_AGENT_ID` в профильном режиме не нужен. Токен виден один раз. Не вставляй его в переписку или конфигурацию Codex и не публикуй в логах. После отзыва или замены прежний токен перестаёт действовать, а запущенные через него исполнители останавливаются. [Пример окружения](../.env.example)
+Sign in to Cozy and open **Profile → AI agent**. One account token lets you configure strategies and existing widgets, read market data, and request that algorithms start or stop. The same token supports observation and starts the local executor. To select an algorithm manually, provide its UUID. The standard trading runtime automatically selects the only enabled algorithm. [Open Cozy](https://cozy.marketmaking.tech)
 
-Используй Node.js 24 или новее. Выполни `npm ci` и `npm test` в корне [этого репозитория](../README.md#установка). Локальный MCP уже входит в него. В примере ниже `checkout` — абсолютный путь к корню репозитория. Подставь свои пути к Node.js и файлу окружения.
+Pass the account token to the local MCP as `COZY_MCP_TOKEN` in a `profile.env` file outside the repository with mode `600`. For public Cozy, set `COZY_API_ORIGIN=https://cozy.marketmaking.tech`. For your own deployment, use its origin without a path. Profile mode does not require `COZY_AGENT_ID`. Cozy shows the token only once. Keep it out of chats, Codex configuration, and logs. Revoking or replacing the token invalidates it and stops executors started with it. [Environment example](../.env.example)
+
+Use Node.js 24 or later. Run `npm ci` and `npm test` from the [repository root](../README.md#installation). The repository includes the local MCP. In this example, `checkout` is the absolute path to the repository root. Substitute your own paths to Node.js and the environment file.
 
 ```sh
 checkout=/absolute/path/to/cozy-trading-agent
@@ -14,52 +16,54 @@ codex mcp add cozy_profile -- /absolute/path/to/node \
   --env-file="$HOME/.config/cozy/profile.env" "${checkout}/agent-runtime/run-mcp.mjs"
 ```
 
-Открой новую сессию Codex и проверь список алгоритмов через `cozy_list_agents`. Для наблюдения тот же файл токена подключается с режимом `observation` и UUID алгоритма. [Подключение рантайма и MCP](../agent-runtime/README.md)
+Open a new Codex session and list the algorithms using `cozy_list_agents`. For observation, configure the same token file in `observation` mode and supply the algorithm UUID. [Set up the runtime and MCP](../agent-runtime/README.md)
 
-Если владелец дал доступ к браузеру и попросил настроить терминал, используй видимый интерфейс в его сессии. Иначе предложи точные шаги и готовые тексты для ручной настройки. Не извлекай cookies, биржевые ключи или другие секреты. Не выдавай новый токен поверх старого без согласования: повторная выдача токена из профиля отзывает прежний.
+If the owner shared browser access and asked you to set up the terminal, use the visible UI in their session. Otherwise, give them the exact steps and text to enter. Leave cookies, exchange keys, and other secrets in place. Check with the owner before issuing a new profile token because issuing one revokes the existing token.
 
-## Рабочий сценарий
+## Setup workflow
 
-1. **Понять задачу.** Уточни, какой рынок смотрим, что считать кандидатом, чем подтверждаем вход, что отменяет идею или означает выход. Зафиксируй интервал проверки, горизонт удержания и лимиты. Если стратегия уже есть, сначала прочитай её и предложи только нужные изменения.
-2. **Подготовить терминал.** В рабочем пространстве используй существующие виджеты, если они подходят. Размести скринер и ИИ-агентов так, чтобы проверять выборку и журнал. Не перемещай другие виджеты без необходимости. Если пользователь хочет отдельное пространство для настройки или эксперимента, создай его отдельно.
-3. **Собрать и импортировать скринеры.** В базовом скринере выставь источники, окна, фильтры и сортировку. Нажми **«Копировать для агента»**. Действие **«Перенести в черновик»** открывает новый черновик. Для уже созданного агента вставь скопированный JSON в строку выборки в его стратегии. Это снимок настроек, не живая ссылка на виджет. Колонки позиции и PnL и раскладка рабочего пространства не экспортируются. Дай выборкам устойчивые имена, например `Кандидаты` и `Подтверждение`, и используй их в критериях. Сохраняй весь JSON. Не своди его к общему `timeframe`, поскольку настройки метрик и источников различаются. В предпросмотре проверь строки, фильтры и сортировку.
-4. **Написать стратегию.** В «Описании» сформулируй идею и порядок использования выборок. В «Критерии входа» и «Критерии выхода» опиши условия отдельно. Укажи, при каких данных нужно ждать, что продолжать отслеживать и что отменяет наблюдение. Числа, которые пользователь будет менять, оформи как именованные параметры с числом и смыслом. Заполни обязательные поля «Проверка, с», целевое удержание, номинал входа, общий лимит и максимум позиций.
-5. **Проверить черновик.** Сверь имена и JSON выборок, критерии, параметры, ограничения и режим. Владелец может сохранить нового агента до добавления скринера. Правки владельца готовой действующей стратегии применяются при автосохранении. Через профильный MCP сохранение оставляет черновик, а команда применения остаётся отдельной. При первом запуске Cozy применяет готовый черновик.
-6. **Передать запуск.** Для первого теста выбери «Наблюдение». Скопируй UUID в **«Обзор → Состояние»** и используй тот же токен из профиля. Проведи один цикл и покажи запись в «Журнале». Дальше предложи [непрерывное наблюдение](observation.md) или объясни [отдельное подключение Bybit](trading.md).
+1. **Understand the task.** Confirm which market to watch, what makes an instrument a candidate, what confirms an entry, and what invalidates the idea or triggers an exit. Establish the check interval, holding horizon, and limits. If a strategy already exists, read it first and propose only the changes needed.
+2. **Set up the terminal.** Reuse suitable widgets already in the workspace. Place the screener and AI agent widgets where the user can check the results and journal. Move other widgets only when necessary. Create a separate workspace if the user wants a dedicated area for setup or experiments.
+3. **Configure and import screeners.** In the base screener, set the sources, windows, filters, and sort order. Click **Copy configuration for AI agent**. **Import into draft** opens a new draft. For an existing agent, paste the copied JSON into the screener row in its strategy. The import captures the current settings. To pick up later widget changes, reimport the configuration. It excludes position and PnL columns and the workspace layout. Give the screeners stable names, such as `Candidates` and `Confirmation`, and use those names in the criteria. Keep the entire JSON because metrics and sources can have different settings that a single `timeframe` cannot represent. Check the rows, filters, and sort order in the preview.
+4. **Write the strategy.** In **Description**, explain the idea and which screeners to use at each step. Specify separate conditions in **Entry criteria** and **Exit criteria**. State when to wait, what to keep watching, and what ends observation. Give every number the user will adjust a parameter name, value, and description. Fill in the required **Check interval, s**, **Target holding time**, entry notional, total limit, and maximum number of positions.
+5. **Review the draft.** Check the screener names and JSON, criteria, parameters, limits, and mode. The owner can save a new agent before adding a screener. Autosave applies changes the owner makes to a ready, active strategy. Saving through the profile MCP saves the draft. Applying it requires a separate command. Cozy applies a ready draft at first launch.
+6. **Hand off the launch.** For the first test, choose **Observe**. Copy the UUID from **Overview → State** and use the same profile token. Run one cycle and show its entry in the **Journal**. Then offer [continuous observation](observation.md) or explain how to [connect Bybit separately](trading.md).
 
-Пример поручения помощнику: «Настрой черновик в режиме наблюдения. Назови скринеры `Кандидаты` и `Подтверждение`. Покажи, на какие строки стратегии они влияют. Не меняй действующую ревизию». В результате покажи список изменений, что проверено и какой шаг остаётся за владельцем.
+An example request is “Set up a draft in observation mode. Name the screeners `Candidates` and `Confirmation`. Show which parts of the strategy use them. Keep the active revision in place.” Report what changed, what you verified, and which step the owner still needs to take.
 
-## Подготовка стратегии к живому запуску
+<a name="подготовка-стратегии-к-живому-запуску"></a>
 
-Пройди этот этап перед каждым запуском или перезапуском встроенной торговли, включая `--dynamics-rules`.
+## Prepare the strategy for live trading
 
-1. **Прочитай алгоритм заново.** Через `cozy_get_agent` получи фактические черновик и активную ревизию. Сверь номер ревизии, условия входа, удержания и выхода, именованные скринеры, Pine-выходы и лимиты. Живой рантайм использует активную ревизию. Если владелец выбрал изменения черновика, проверь, что нужная ревизия применена, и прочитай её повторно.
-2. **Проверь, какие числа стоит вынести в параметры.** Бери их из прочитанного черновика. Для каждого запиши исходное условие, имя, значение и единицу. Сохрани метрику, окно, знак, оператор сравнения и направление. Повторяющийся однозначный порог вынеси в `customParameters` один раз и ссылайся на его точное имя из критериев. Переиспользуй существующие имена, которые читает рантайм. Интервал проверки, целевое удержание, жёсткие лимиты и настройки скринера уже имеют свои поля.
-3. **Сверь границы и покажи спорные места.** Сравни старый и предлагаемый текст на значениях до порога, ровно на нём и после. Сохрани неоднозначные условия до решения владельца. Например, формулировка «через час» может означать одну проверку или начало регулярных проверок. Если текст предлагает держать убыточную позицию после жёсткого лимита, покажи, когда сработает защита. Обзор и запуск сами по себе не разрешают сохранять или применять правки.
-4. **Подготовь запуск для прочитанной активной ревизии.** Для обычного встроенного режима подготовь локальный план и передай его абсолютный путь через `--strategy-plan`. Для `--dynamics-rules` правила готовятся при запуске. Пользуйся [командами торгового рантайма](trading.md#как-запустить-торговый-рантайм).
+Follow these steps before every launch or restart of built-in trading, including `--dynamics-rules`.
 
-Пример переноса симметричных порогов `≤ −2%` и `≥ +2%`. Заведи `MinEntryDeviationPct = 2` с описанием «Минимальная величина изменения цены в скринере, в процентных пунктах». В лонговой ветке сравни `price_delta_per ≤ −MinEntryDeviationPct`, в шортовой — `price_delta_per ≥ MinEntryDeviationPct`. Условия по F7 и направление сортировки сохраняются в своих ветках. При остальных выполненных условиях `−2,00` и `+2,00` проходят свои проверки, `−1,99` и `+1,99` не проходят. Если стратегия ждёт восстановления 70% исходного отклонения, это отдельный параметр `RecoveryTargetPct = 70` со своей единицей — процент от исходного отклонения.
+1. **Read the algorithm again.** Use `cozy_get_agent` to get its current draft and active revision. Check the revision number, entry, hold, and exit conditions, named screeners, Pine outputs, and limits. Live trading uses the active revision. If the owner chose the draft changes, confirm that the intended revision was applied and read it again.
+2. **Identify thresholds suitable for named parameters.** Use the draft you just read. For each threshold, record the original condition, name, value, and unit. Preserve the metric, window, sign, comparison operator, and direction. Put an unambiguous threshold that appears more than once in `customParameters` once and use its exact name in the criteria. Reuse names the runtime already reads. The check interval, target hold time, hard limits, and screener settings already have dedicated fields.
+3. **Check the boundaries and flag ambiguous conditions.** Compare the old and proposed wording just below, exactly at, and just above the threshold. Keep ambiguous conditions pending the owner’s decision. For example, “after an hour” could mean a single check or the start of recurring checks. If the text says to hold a losing position past a hard limit, show when the protective exit will trigger. Reviewing or launching the strategy does not authorize saving or applying edits.
+4. **Prepare the launch for the active revision you read.** For standard built-in trading, prepare a local plan and pass its absolute path through `--strategy-plan`. With `--dynamics-rules`, the runtime prepares the rules at launch. [Trading runtime commands](trading.md#launch-the-trading-runtime)
 
-## Если работа идёт через API владельца
+For symmetric thresholds `≤ −2%` and `≥ +2%`, define `MinEntryDeviationPct = 2` with the description “Minimum magnitude of the price change in the screener, in percentage points.” For longs, compare `price_delta_per ≤ −MinEntryDeviationPct`. For shorts, compare `price_delta_per ≥ MinEntryDeviationPct`. Keep the F7 conditions and sort direction for each side. If the other conditions hold, `−2.00` and `+2.00` pass their respective checks, while `−1.99` and `+1.99` fail. If the strategy waits for 70% of the initial deviation to recover, use a separate parameter, `RecoveryTargetPct = 70`, measured as a percentage of the initial deviation.
 
-HTTP ниже — пути через шлюз Cozy. Это интерфейс авторизованного терминала, а не API сессионного токена наблюдения. Для изменений агенту нужен одобренный способ действий от имени владельца. Изменения агента требуют браузерной сессии и проверки origin. Не пытайся заменить их заголовком `Bearer` с токеном `read` или `observe`.
+## Use the owner API
 
-| Задача | Существующий интерфейс |
+These HTTP paths go through the Cozy gateway and use the authenticated terminal interface. The observation session token has a separate API. To make changes, use a method the owner approved for acting on their behalf. Changing an agent requires a browser session and an origin check. A `Bearer` header with a `read` or `observe` token cannot satisfy those requirements.
+
+| Task | Interface |
 | --- | --- |
-| Найти рабочие пространства и записать их настройки | `GET /api/users/v1/workspaces`, `PUT /api/users/v1/workspaces/{workspaceId}`. Не пересобирай всё пространство без чтения существующих настроек. |
-| Прочитать и обновить виджеты | `GET /api/users/v1/widgets`, `PUT /api/users/v1/widgets/{widgetId}`. Проверь привязку к рабочему пространству, положение и настройки виджета. |
-| Список агентов, создание и черновик | `GET` / `POST /api/users/v1/agents`, `GET` / `PUT /api/users/v1/agents/{id}`. Для `PUT` отправляй текущую ревизию черновика в `If-Match`, конфигурацию целиком. При `409 AGENT_REVISION_CHANGED` перечитай черновик перед повтором. |
-| Предпросмотр выборки | `POST /api/users/v1/agents/preview` с `{screenerConfig}`. Это рыночный срез, а не решённая моделью сделка. Для импорта используй исходный экспорт скринера. |
-| Применение ревизии | `POST /api/users/v1/agents/{id}/command` с `action: "apply"` и `expectedRevision`. Применение не запускает рантайм. |
-| Управлять локальным наблюдением | `POST /api/users/v1/agents/{id}/session-loop`, `action: "start"`, `"pause"` или `"stop"`. |
+| List workspaces and update their settings | `GET /api/users/v1/workspaces`, `PUT /api/users/v1/workspaces/{workspaceId}`. Read the current settings before rebuilding a workspace. |
+| Read and update widgets | `GET /api/users/v1/widgets`, `PUT /api/users/v1/widgets/{widgetId}`. Verify the workspace assignment, position, and widget settings. |
+| List agents, create one, or edit a draft | `GET` / `POST /api/users/v1/agents`, `GET` / `PUT /api/users/v1/agents/{id}`. For `PUT`, send the full configuration and the current draft revision in `If-Match`. On `409 AGENT_REVISION_CHANGED`, read the draft again before retrying. |
+| Preview screener results | `POST /api/users/v1/agents/preview` with `{screenerConfig}`. The response is a market snapshot. Use the original screener export for imports. |
+| Apply a revision | `POST /api/users/v1/agents/{id}/command` with `action: "apply"` and `expectedRevision`. Start the runtime separately. |
+| Control local observation | `POST /api/users/v1/agents/{id}/session-loop` with `action: "start"`, `"pause"`, or `"stop"`. |
 
-## Настройка одним токеном из MCP
+## Set up Cozy through MCP with one token
 
-1. Выбери нужный алгоритм через `cozy_list_agents` и прочитай его через `cozy_get_agent`. Для настройки используй `cozy_save_agent_draft`. При сохранении существующего черновика передавай его `expectedRevision`.
-2. Для раскладки используй `cozy_read_workspace_layouts` и `cozy_update_workspace_widget`. Второй инструмент двигает или меняет размер существующего виджета, а для скринера принимает совместимую экспортированную конфигурацию. Передай полученные версии рабочего пространства и виджета. Пробу выборки можно сделать через `cozy_preview_agent_screener`, рынок действующего алгоритма читает `cozy_agent_market_context`.
-3. Применяй и запускай алгоритм через `cozy_agent_command`, используя версию, которую действительно прочитал. Перед живым запуском пройди [подготовку стратегии](#подготовка-стратегии-к-живому-запуску). У нового алгоритма нет торгового допуска. **Только владелец** может разрешить или отозвать торговлю в карточке. Допуск действует на все ревизии этого алгоритма. Агент не может одобрить сам себя или снять остановку владельца.
-4. Перед тем как сказать «работает», проверь состояние и ответ рантайма через `cozy_get_agent` или журнал. Принятая команда поиска исполнителя не означает запуск, а запуск не означает исполненную заявку.
+1. Find the algorithm with `cozy_list_agents` and read it with `cozy_get_agent`. To configure it, use `cozy_save_agent_draft`. When saving an existing draft, supply its `expectedRevision`.
+2. For the layout, use `cozy_read_workspace_layouts` and `cozy_update_workspace_widget`. The latter moves or resizes an existing widget and accepts a compatible screener export for a screener widget. Provide the workspace and widget versions you received. Use `cozy_preview_agent_screener` to preview screener results and `cozy_agent_market_context` to read market data for an active algorithm.
+3. Apply and start the algorithm using `cozy_agent_command` with the version you actually read. Before a live launch, [prepare the strategy](#prepare-the-strategy-for-live-trading). New algorithms start without trading authorization. **Only the owner** can grant or revoke it in the algorithm card. Authorization covers all revisions of that algorithm. An agent cannot authorize itself or override a stop issued by the owner.
+4. Before reporting that it is running, verify the state and runtime acknowledgement through `cozy_get_agent` or the journal. Finding an available executor, starting it, and filling an order are separate events. An accepted command confirms only acceptance.
 
-Профильный MCP не запускает локальный процесс. Для цикла наблюдения и отдельного исполнителя используется тот же токен. Bybit подключается существующей формой **«Профиль → Bybit»**. Сохранённое подключение получает только подтверждённый торговый рантайм. Профильный MCP не видит биржевых секретов. Не проси пользователя вводить их повторно в настройку рантайма. [Биржевое подключение](trading.md)
+The profile MCP leaves starting local processes to the operator. Use the same token for the observation loop and the separate executor. Connect Bybit through the existing **Profile → Bybit** form. Only the confirmed trading runtime gets the saved connection. The profile MCP cannot access exchange secrets. The user does not need to re-enter them for the runtime. [Exchange connection](trading.md)
 
-Если нужны Pine-колонки, найди воркспейс через `cozy_read_workspace_layouts` и индикатор через `cozy_list_workspace_pine_indicators`. Для локальной привязки нужны идентификаторы воркспейса, индикатора и выбранного вывода, а не копия кода или параметров. [Настройка локального Pine](../pine-local/README.md)
+If the strategy needs Pine columns, find the workspace using `cozy_read_workspace_layouts` and the indicator using `cozy_list_workspace_pine_indicators`. To link them locally, use the workspace, indicator, and selected output IDs. The runtime gets the code and parameters from that link. [Set up local Pine](../pine-local/README.md)

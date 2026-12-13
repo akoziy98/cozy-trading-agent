@@ -3,20 +3,22 @@ name: cozy-trading-agent
 description: Use when setting up a Cozy Trading workspace, screener, or AI agent, running or evaluating Cozy market observation, or designing or operating a Cozy agent connected to a Bybit account.
 ---
 
-# Cozy Trading для ИИ-агента
+# Cozy Trading for AI agents
 
-Cozy хранит стратегию, скринеры, лимиты, журнал и команды владельца. Локальный MCP подключает чат к платформе, а рантайм ведёт наблюдение или торговлю. Биржевое состояние читает локальный коннектор Bybit. Выбери режим по задаче, проверь доступные инструменты и прочитай нужную инструкцию. [Открыть Cozy](https://cozy.marketmaking.tech)
+[Русский](SKILL.ru.md)
 
-| Задача | Инструкция | Граница доступа |
+Cozy stores the strategy, screeners, limits, journal, and owner commands. A local MCP server connects the chat client to Cozy. The runtime observes the market or trades, and the local Bybit broker reads exchange account state. Choose the mode for the task, check which tools are available, and read the appropriate guide. [Open Cozy](https://cozy.marketmaking.tech)
+
+| Task | Guide | Access |
 | --- | --- | --- |
-| Настроить виджеты, скринеры и стратегию, подготовить запуск | [Настройка Cozy](references/setup.md) | Используй токен из профиля. Токен наблюдения не меняет настройки. |
-| Проанализировать рынок, вести список тикеров и журнал | [Наблюдение](references/observation.md) | Токен из профиля даёт доступ к выбранному алгоритму. Запись наблюдений не даёт прав торговать. |
-| Читать открытые позиции или спроектировать вход, сопровождение и выход | [Bybit и торговый режим](references/trading.md) | Пользователь даёт агенту только токен Cozy. После допуска рантайм сам получает сохранённое подключение в [локальный брокер Bybit](broker/bybit/README.md). Модель и MCP не получают ключи. |
-| Начать чистый прогон и уменьшить контекст | [Расход токенов](references/token-efficiency.md) | Свежая нить на запуск уже работает. Короткий контекст на каждый анализ — отдельный эксперимент. |
+| Configure widgets, screeners, and the strategy, or prepare a launch | [Cozy setup](references/setup.md) | Use the account token from the Cozy profile. Changing settings requires the profile token. |
+| Analyze the market, maintain a watchlist, and record observations | [Observation](references/observation.md) | The profile token grants access to the selected algorithm. Recording observations grants no trading authority. |
+| Read open positions or design entry, position management, and exit rules | [Bybit and trading mode](references/trading.md) | The user provides only a Cozy token. Once authorized, the runtime passes the saved exchange connection directly to the [local Bybit broker](broker/bybit/README.md). Keep the exchange keys out of the model and MCP. |
+| Start a clean run and reduce context | [Token usage](references/token-efficiency.md) | A new thread per launch is already supported. Short context for each analysis is a separate experiment. |
 
-- Для публичного Cozy используй `COZY_API_ORIGIN=https://cozy.marketmaking.tech`. Для своей установки возьми указанный владельцем адрес. Уточни недостающие данные по агенту, задаче или доступу. Не проси вставлять ключи, токены или cookies в промпт. Указывай на локальный файл окружения или настроенный MCP. [Подключение](references/setup.md)
-- В настройке различай черновик и активную ревизию. Сообщай, что удалось настроить, что предстоит подтвердить владельцу и как проверить результат. Не меняй режим или активную стратегию попутно.
-- Перед каждым живым запуском встроенного режима пройди [подготовку стратегии](references/setup.md#подготовка-стратегии-к-живому-запуску). Прочитай свежие черновик и активную ревизию, проверь пороги и покажи владельцу спорные условия. Для обычной торговли подготовь локальный план и передай `--strategy-plan` с абсолютным путём. Режим `--dynamics-rules` готовит свои правила при запуске. [Команды запуска](references/trading.md#как-запустить-торговый-рантайм)
-- Для анализа используй именованные выборки и свежие метрики по символу. Читай время следующего запроса из `nextRequestAt` именно для того типа запроса, который его вернул. Тикер из watchlist или управляемая позиция не исчезают при выпадении из скринера.
-- Для торговли нужен допуск владельца на алгоритм. Он действует на все его ревизии, но не наследуется другими алгоритмами. Модель формирует намерение. Коннектор проверяет разрешение, аккаунт, владение, состояние заявки, лимиты и команды Cozy непосредственно перед отправкой. Запись `open` в журнале наблюдения не открывает позицию. Не автоматизируй клики по торговому виджету и не используй серверный `/trade`.
-- Не раздувай контекст. Не перечитывай все инструкции и не пересылай историю чата между циклами. Держи состояние вне модели, передавай актуальную стратегию, достаточные метрики, компактную историю по тикерам и признак неполного охвата. Не экономь токены удалением данных, от которых зависит решение.
+- For the public Cozy service, use `COZY_API_ORIGIN=https://cozy.marketmaking.tech`. For a private installation, use the address provided by the owner. Clarify any missing details about the agent, task, or access. Direct the user to a local environment file or a configured MCP server and keep keys, tokens, and cookies out of prompts. [Connect Cozy](references/setup.md)
+- Distinguish the draft from the active revision during setup. Report what you configured, what the owner needs to confirm, and how to verify the result. Preserve the mode and active strategy during unrelated work.
+- Complete [strategy preparation](references/setup.md#prepare-the-strategy-for-live-trading) before every live launch in a built-in mode. Read the current draft and active revision, check the thresholds, and flag ambiguous criteria for the owner. For ordinary trading, prepare a local plan and pass its absolute path through `--strategy-plan`. The `--dynamics-rules` mode prepares its rules at launch. [Launch commands](references/trading.md#launch-the-trading-runtime)
+- Analyze named screener selections and use fresh metrics for each symbol. Use the `nextRequestAt` value from the specific request type that returned it. Keep tracking watchlist symbols and managed positions even if they leave the screener.
+- Trading requires owner approval for the algorithm. Approval covers all revisions of that algorithm and stays scoped to it. The model proposes an intent. Immediately before submission, the broker verifies approval, account, ownership, order state, limits, and Cozy commands. An `open` observation only records a decision. Route execution through the local broker and leave the trading widget and server `/trade` endpoint out of the workflow.
+- Keep context small. Read the guides you need, persist state outside the model, and leave chat history out of each cycle. Pass the active strategy, the metrics needed to decide, a short symbol history, and any indication that coverage is incomplete. Keep every input that can change the decision.

@@ -1,4 +1,5 @@
 import { hasFreshMarketSnapshot, metricFreshnessExplanation, metricLabel, metricSourceName, readMetricFreshness, SOURCE_AGE_MS } from './market-freshness.mjs';
+import { limitDecimalPattern, readLimitOrder, restingTimeInForce } from '../limit-order.mjs';
 
 const SYMBOL = /^[A-Z0-9]{1,32}USDT$/;
 const METRIC = /^[A-Za-z][A-Za-z0-9_]{0,63}$/;
@@ -10,6 +11,10 @@ const directions = ['long', 'short'];
 const setups = ['continuation', 'reversal'];
 const actions = ['wait', 'hold', 'open', 'close'];
 const keys = ['action', 'symbol', 'screener', 'direction', 'setup', 'requiredMetrics', 'reason'];
+const liveActions = [...actions, 'reduce', 'cancel'];
+const liveKeys = [...keys, 'limitOrder', 'orderId'];
+const orderDecimal = { type: 'string', pattern: limitDecimalPattern.source };
+const orderIdPattern = '^[A-Za-z0-9_-]{1,64}$';
 const entryRecheckReasons = {
   unverified: 'Исходные данные больше не подтверждают вход.',
   invalidTime: 'Не удалось сверить время исходных данных для входа.',
@@ -89,6 +94,19 @@ export const decisionOutputSchema = {
     screener: nullable({ type: 'string', minLength: 1, maxLength: 100 }), direction: nullable(enumType(directions)),
     setup: nullable(enumType(setups)), requiredMetrics: { type: 'array', maxItems: 32, items: { type: 'string', pattern: METRIC.source } },
     reason: { type: 'string', minLength: 1, maxLength: MAX_REASON },
+  },
+};
+
+export const restingDecisionOutputSchema = {
+  ...decisionOutputSchema, required: liveKeys,
+  properties: {
+    ...decisionOutputSchema.properties,
+    action: enumType(liveActions),
+    orderId: nullable({ type: 'string', pattern: orderIdPattern }),
+    limitOrder: nullable({
+      type: 'object', additionalProperties: false, required: ['price', 'quantity', 'timeInForce'],
+      properties: { price: orderDecimal, quantity: nullable(orderDecimal), timeInForce: enumType(restingTimeInForce) },
+    }),
   },
 };
 
@@ -244,7 +262,7 @@ export function createDecisionCore({ lookbackSamples = 6, maxCandidates = 12 } =
       !Number.isSafeInteger(maxCandidates) || maxCandidates < 1 || maxCandidates > 100) throw new RangeError('Invalid decision evidence bounds');
   const history = new Map();
   let revision, owner;
-  return { build({ context, nowMs, account, agentId } = {}) {
+  return { build({ context, nowMs, account, agentId, workingOrders } = {}) {
     const config = context?.config;
     const evidence = { nowMs, samples: new Map(), positions: [], dynamics: false };
     if (!objectValue(config) || !Number.isSafeInteger(nowMs) || nowMs <= 0 || !Number.isSafeInteger(context?.revision) || context.revision < 1 ||
@@ -258,6 +276,7 @@ export function createDecisionCore({ lookbackSamples = 6, maxCandidates = 12 } =
     evidence.dynamics = dynamics;
     const settings = projectConfig(config, dynamics);
     if (!settings) return { input: null, evidence };
+    if (workingOrders !== undefined) evidence.workingOrders = workingOrders;
     evidence.intervalMs = Math.max(1_000, Math.min(60_000, (settings.checkIntervalSeconds ?? 10) * 1_000));
     evidence.positions = projectPositions(account, agentId, config, nowMs);
     const ownedSymbols = new Set(evidence.positions.map(({ symbol }) => symbol));
@@ -314,7 +333,9 @@ export function createDecisionCore({ lookbackSamples = 6, maxCandidates = 12 } =
     const screeners = windows.map(({ available, market, ...window }) => ({ ...window, ...describeMetrics(market, window.rows),
       coverage: { ...window.coverage, selected: window.rows.length, eligible: available.length,
         candidatesComplete: window.coverage.complete && window.coverage.unassessed === 0 && window.rows.length === available.length } }));
-    const input = chosen.size ? structuredClone({ revision, config: settings, screeners, positions: evidence.positions }) : null;
+    const input = chosen.size || workingOrders?.length ? structuredClone({ revision, config: settings, screeners,
+      positions: evidence.positions, ...(workingOrders !== undefined && { workingOrders }),
+    }) : null;
     return { input, evidence };
   } };
 }
@@ -337,8 +358,26 @@ function dynamicsProof(raw, sample, history, intervalMs) {
 }
 
 export function validateDecision(raw, evidence) {
-  if (!objectValue(raw) || Object.keys(raw).length !== keys.length || keys.some((key) => !Object.hasOwn(raw, key)) ||
-      !actions.includes(raw.action) || !hasText(raw.reason, MAX_REASON)) return undefined;
+  const restingEnabled = Array.isArray(evidence?.workingOrders);
+  if (!objectValue(raw) || Object.keys(raw).some((key) => !(restingEnabled ? liveKeys : keys).includes(key)) ||
+      keys.some((key) => !Object.hasOwn(raw, key)) ||
+      !(restingEnabled ? liveActions : actions).includes(raw.action) || !hasText(raw.reason, MAX_REASON)) return undefined;
+  const { orderId, limitOrder, ...decision } = raw;
+  if (raw.action === 'cancel') {
+    const order = evidence.workingOrders.find((row) => row.orderId === orderId && row.symbol === raw.symbol);
+    if (!order || limitOrder != null || raw.screener !== null || raw.direction !== null || raw.setup !== null ||
+        !Array.isArray(raw.requiredMetrics) || raw.requiredMetrics.length) return undefined;
+    return { ...decision, orderId, positionIdx: order.positionIdx, requiredMetrics: [], reason: raw.reason.trim() };
+  }
+  if (orderId != null) return undefined;
+  let terms;
+  if (limitOrder != null) {
+    if (!['open', 'reduce', 'close'].includes(raw.action)) return undefined;
+    const { quantity, ...requiredTerms } = limitOrder;
+    terms = readLimitOrder(quantity === null ? requiredTerms : limitOrder);
+    if (!terms) return undefined;
+  }
+  if (raw.action === 'reduce' && terms?.quantity === undefined) return undefined;
   if (raw.action === 'wait') {
     return { action: 'wait', symbol: null, screener: null, direction: null, setup: null, requiredMetrics: [], reason: raw.reason.trim() };
   }
@@ -355,13 +394,14 @@ export function validateDecision(raw, evidence) {
           symbol === raw.symbol && direction === raw.direction) || (evidence.dynamics &&
           (!DYNAMICS.every((metric) => raw.requiredMetrics.includes(metric)) ||
             !dynamicsProof(raw, confirmed.sample, confirmed.history, evidence.intervalMs)))) return undefined;
-  } else if (raw.action === 'close') {
+  } else if (raw.action === 'close' || raw.action === 'reduce') {
     const position = evidence.positions.find(({ symbol, direction }) => symbol === raw.symbol && direction === raw.direction);
     if (!directions.includes(raw.direction) || !position) return undefined;
-    // A close can echo its proven entry label, but cannot select or override it.
+    // An exit can echo its proven entry label without changing it.
     if (raw.setup !== null && (!setups.includes(raw.setup) || raw.setup !== position.entrySetup)) return undefined;
   } else if (raw.setup !== null) return undefined;
-  return { ...raw, setup: raw.action === 'close' ? null : raw.setup, requiredMetrics: [...raw.requiredMetrics], reason: raw.reason.trim() };
+  return { ...decision, setup: ['close', 'reduce'].includes(raw.action) ? null : raw.setup, requiredMetrics: [...raw.requiredMetrics],
+    reason: raw.reason.trim(), ...(terms && { limitOrder: terms }) };
 }
 
 export function readEntryPriceDeviation(decision, evidence) {
@@ -375,7 +415,7 @@ const decisionMetrics = (intent, entry) => new Set([...intent.requiredMetrics,
 /** Review the evidence the model actually saw, not the age after journaling or waiting for the broker. */
 export function recheckDecisionFreshness(decision, { initialEvidence, decisionAtMs, onRejection } = {}) {
   const intent = validateDecision(decision, initialEvidence);
-  if (!['open', 'close'].includes(intent?.action)) return rejectEntryRecheck(onRejection, 'unverified');
+  if (!['open', 'reduce', 'close'].includes(intent?.action)) return rejectEntryRecheck(onRejection, 'unverified');
   if (!Number.isSafeInteger(decisionAtMs) || decisionAtMs < initialEvidence.nowMs) return rejectEntryRecheck(onRejection, 'invalidTime');
   const entry = initialEvidence.samples.get(scopeKey(intent.screener, intent.symbol));
   for (const metric of decisionMetrics(intent, entry)) {

@@ -288,3 +288,123 @@ test('preserves exact integer arithmetic with tiny tick sizes', () => {
     price: '0.00000019', qty: '5263157', reduceOnly: false, orderLinkId: undefined,
   });
 });
+
+test('preserves the requested maker entry price and ETH quantity and reserves its exact notional', () => {
+  const f = fixture();
+  const eth = 'ETHUSDT';
+  f.intent = { action: 'open', symbol: eth, positionIdx: 1, side: 'Buy', notionalUsdt: 20,
+    limitOrder: { price: '2500.05', quantity: '0.02', timeInForce: 'PostOnly' } };
+  f.positionMode = 'hedge';
+  f.instrument.symbol = eth;
+  f.ticker = { symbol: eth, bid1Price: '2599.95', ask1Price: '2600' };
+  assert.deepEqual(orderPolicy.planOrderWithRisk(f), {
+    body: { category: 'linear', symbol: eth, side: 'Buy', positionIdx: 1, orderType: 'Limit', timeInForce: 'PostOnly',
+      price: '2500.05', qty: '0.02', reduceOnly: false, orderLinkId: f.orderLinkId },
+    entryNotionalUsdt: '50.001',
+  });
+});
+
+test('defaults maker entry quantity from the notional target at the explicit price', () => {
+  const f = fixture();
+  f.intent.notionalUsdt = '20';
+  f.intent.limitOrder = { price: '80', timeInForce: 'PostOnly' };
+  assert.equal(planOrder(f).qty, '0.25');
+  assert.equal(orderPolicy.planOrderWithRisk(f).entryNotionalUsdt, '20');
+});
+
+test('GTC may cross the spread at its explicit price and reserves the current upper quote envelope on a sell', () => {
+  const f = fixture();
+  f.intent.side = 'Sell';
+  f.intent.limitOrder = { price: '90', quantity: '1', timeInForce: 'GTC' };
+  const { body, entryNotionalUsdt } = orderPolicy.planOrderWithRisk(f);
+  assert.deepEqual([body.price, body.qty, body.timeInForce, entryNotionalUsdt], ['90', '1', 'GTC', '100.55075']);
+  f.intent.limitOrder.price = '110';
+  assert.equal(orderPolicy.planOrderWithRisk(f).entryNotionalUsdt, '110');
+});
+
+test('requires supported explicit order terms without silently rounding or raising a requested size', () => {
+  for (const [terms, code] of [
+    [null, 'limitOrder'],
+    [{ price: '90', timeInForce: 'IOC' }, 'limitOrder'],
+    [{ price: '90', timeInForce: 'GTC', qty: '0.25' }, 'limitOrder'],
+    [{ price: 90, timeInForce: 'GTC' }, 'limitOrder'],
+    [{ price: '90.01', timeInForce: 'GTC' }, 'price'],
+    [{ price: '1000000.05', timeInForce: 'GTC' }, 'price'],
+    [{ price: '90', quantity: 0.25, timeInForce: 'GTC' }, 'limitOrder'],
+    [{ price: '90', quantity: '0.025', timeInForce: 'GTC' }, 'quantity'],
+    [{ price: '90', quantity: '0.02', timeInForce: 'GTC' }, 'notional'],
+    [{ price: '90', quantity: '100.01', timeInForce: 'GTC' }, 'quantity'],
+  ]) {
+    const f = fixture();
+    f.intent.limitOrder = terms;
+    assert.throws(() => planOrder(f), { code });
+  }
+});
+
+test('builds a resting reduce-only take profit for the exact partial or full owned position', () => {
+  const f = fixture();
+  f.intent = { action: 'reduce', symbol, positionIdx: 0,
+    limitOrder: { price: '110', quantity: '0.02', timeInForce: 'PostOnly' } };
+  f.account.positions = [position(0, 'Buy')];
+  assert.deepEqual(orderPolicy.planOrderWithRisk(f), {
+    body: { category: 'linear', symbol, side: 'Sell', positionIdx: 0, orderType: 'Limit', timeInForce: 'PostOnly',
+      price: '110', qty: '0.02', reduceOnly: true, orderLinkId: f.orderLinkId },
+  });
+  f.intent.action = 'close';
+  delete f.intent.limitOrder.quantity;
+  assert.equal(planOrder(f).qty, '1.23');
+  f.intent.limitOrder.quantity = '1.23';
+  assert.equal(planOrder(f).qty, '1.23');
+});
+
+test('validates explicit reduce and close size against the verified owned position', () => {
+  const f = fixture();
+  f.intent = { action: 'reduce', symbol, positionIdx: 0,
+    limitOrder: { price: '110', timeInForce: 'PostOnly' } };
+  f.account.positions = [position(0, 'Buy')];
+  assert.throws(() => planOrder(f), { code: 'quantity' });
+  for (const quantity of ['1.23', '1.24']) {
+    f.intent.limitOrder.quantity = quantity;
+    assert.throws(() => planOrder(f), { code: 'quantity' });
+  }
+  f.intent.action = 'close';
+  for (const quantity of ['1.22', '1.24']) {
+    f.intent.limitOrder.quantity = quantity;
+    assert.throws(() => planOrder(f), { code: 'quantity' });
+  }
+  f.intent.limitOrder.quantity = '1.23';
+  f.account.positions = [position(0, 'Buy', '1.23', 'other-agent')];
+  assert.throws(() => planOrder(f), { code: 'close' });
+});
+
+test('rejects a fixed-price exit combined with a book-confirmed profit exit', () => {
+  const f = profitClose();
+  f.intent.limitOrder = { price: '110', timeInForce: 'PostOnly' };
+  assert.throws(() => planOrder(f), { code: 'limitOrder' });
+});
+
+test('blocks explicit duplicates in the position slot while preserving a protective IOC close', () => {
+  const f = fixture();
+  f.intent.limitOrder = { price: '90', timeInForce: 'PostOnly' };
+  f.positionMode = 'hedge';
+  f.intent.positionIdx = 1;
+  const entry = { ...position(1, 'Buy'), open: true, intent: 'entry', reduceOnly: false };
+  const exit = { ...position(1, 'Sell'), open: true, intent: 'exit', reduceOnly: true };
+  f.account.orders = [{ ...exit, positionIdx: 2, side: 'Buy' }];
+  assert.equal(planOrder(f).price, '90');
+  for (const order of [entry, exit]) {
+    f.account.orders = [order];
+    assert.throws(() => planOrder(f), { code: 'direction' });
+  }
+  f.account.orders = [];
+  f.account.positions = [position(1, 'Buy')];
+  assert.throws(() => planOrder(f), { code: 'direction' });
+  f.intent = { ...f.intent, action: 'close', limitOrder: { price: '110', timeInForce: 'PostOnly' } };
+  for (const order of [entry, exit]) {
+    f.account.orders = [order];
+    assert.throws(() => planOrder(f), { code: 'close' });
+  }
+  f.account.orders = [exit];
+  delete f.intent.limitOrder;
+  assert.equal(planOrder(f).timeInForce, 'IOC');
+});

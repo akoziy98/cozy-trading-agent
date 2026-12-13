@@ -1,6 +1,8 @@
-# Выгрузка журнала и истории Bybit
+# Export the Cozy journal and Bybit trade history
 
-Запускай из корня `cozy-trading-agent` на Node.js 24 или новее. Используй уже настроенный файл профиля Cozy. Сервер сам подписывает два маршрута Bybit V5 — `GET /v5/execution/list` и `GET /v5/position/closed-pnl`. В файл профиля и аргументы скрипта не добавляй биржевые ключи. Для выгрузки не нужно активировать алгоритм или получать токен торгового рантайма.
+[Русский](bybit-export.ru.md)
+
+Run from the root of `cozy-trading-agent` with Node.js 24 or later and your existing Cozy profile file. The Cozy server signs the Bybit V5 requests to `GET /v5/execution/list` and `GET /v5/position/closed-pnl`. Keep exchange keys out of the profile file and script arguments. The export can run without activating the algorithm or obtaining a trading runtime token.
 
 ```sh
 node --env-file="$HOME/.config/cozy/profile.env" \
@@ -13,10 +15,10 @@ node --env-file="$HOME/.config/cozy/profile.env" \
   --out "$COZY_REVIEW_OUT"
 ```
 
-Подставь UUID алгоритма и номер использованной ревизии. Для трёх дат используй ISO 8601 с явным часовым поясом. `--start` и `--end` — время реального запуска и окончания окна. `--through` — более поздняя граница, до которой проверяешь связанные исполнения и закрытия. По умолчанию она равна `--end`. Для `--out` используй отдельный приватный каталог вне репозитория и папки навыка. Для публичного Cozy задай в окружении `COZY_API_ORIGIN=https://cozy.marketmaking.tech`. Для локальной установки адрес по умолчанию `http://localhost:8080`.
+Pass the algorithm UUID and the revision used in the run. Use ISO 8601 with an explicit time zone for all three dates. Set `--start` and `--end` to the actual start and end of the trading window. Use `--through` as a later cutoff for checking related fills and closes. It defaults to `--end`. Set `--out` to a separate private directory outside the repository and skill directory. For public Cozy, set `COZY_API_ORIGIN=https://cozy.marketmaking.tech` in the environment. The default for a local installation is `http://localhost:8080`.
 
-Сначала скрипт читает журнал алгоритма с токеном профиля. Затем он загружает историю по тикерам с биржевыми идентификаторами из окна. `--symbol` можно указать несколько раз для тикеров, которые по независимым данным относятся к прогону, например если их ранняя запись выпала из хранения журнала. Полная пагинация не восстанавливает уже удалённые записи Cozy.
+The script first reads the algorithm's journal with the profile token. It then fetches trade history for symbols with exchange order IDs in the window. Repeat `--symbol` to include additional symbols that independent evidence ties to the run, for example when their original records have aged out of the journal. Pagination covers only journal records that Cozy still retains.
 
-В `trade-review.json` проверь границы окна, покрытие журнала и по каждому тикеру поля `executions` и `closedPnl`. По совпадающим идентификаторам связывай ордер и исполнения с решением Cozy. Строки того же тикера с другими идентификаторами могут отражать ручные сделки или другой алгоритм. Чтобы связать позднее внешнее закрытие с эпизодом, проверь направление, объём, состояние позиции и все исполнения между входом и выходом. При неоднозначном сопоставлении оставь его неподтверждённым. Отнеси комиссию и funding к нужному эпизоду, а позднее закрытие — за пределы реализованного PnL окна.
+In `trade-review.json`, check the window boundaries and journal coverage, then review each symbol's `executions` and `closedPnl` fields. Match orders and fills to Cozy decisions by their IDs. Rows for the same symbol with other IDs may be manual trades or orders from another algorithm. Before linking a late external close to an episode, check the side, size, position state, and all fills between entry and exit. Leave ambiguous matches unconfirmed. Assign trading fees and funding to the relevant episode and account for late closes outside the trading window's realized PnL.
 
-Если профиль, подключение или маршрут чтения недоступны, проверь фактическую ошибку и используй предыдущую подписанную выгрузку, если она покрывает нужный интервал. В остальных случаях приведи подтверждённые записи Cozy и укажи, какие биржевые цифры остались без сверки.
+If the profile, connection, or read route is unavailable, inspect the actual error and use a previously saved signed export if it covers the interval. Otherwise, report the confirmed Cozy records and specify which exchange figures could not be reconciled.

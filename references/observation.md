@@ -1,58 +1,62 @@
-# Наблюдение по стратегии Cozy
+# Observe the market with a Cozy strategy
 
-Наблюдение читает рынок и пишет выводы в Cozy. Оно не отправляет ордера. Даже `open`, `reduce` и `close` в журнале означают вывод модели, не действие на счёте.
+[Русский](observation.ru.md)
 
-## Подключить локальный MCP к чату
+Observation reads market data and records decisions in Cozy. It cannot place orders. Journal entries for `open`, `reduce`, and `close` capture the model’s decisions without changing the account.
 
-1. Сохрани алгоритм в режиме **«Наблюдение»** и скопируй UUID в **«Обзор → Состояние»**. Используй приватный `profile.env` с токеном из **«Профиль → ИИ-агент»** и `COZY_API_ORIGIN=https://cozy.marketmaking.tech`. [Настройка Cozy](setup.md)
-2. Установи зависимости из [корня репозитория](../README.md#установка). В Codex зарегистрируй локальный stdio MCP с тем же файлом токена и режимом `observation`. Для этого режима нужен UUID, выпуск другого токена не нужен. В примерах ниже `checkout` — абсолютный путь к корню репозитория.
+## Connect the local MCP to a chat
+
+1. Save the algorithm in **Observe** mode and copy its UUID from **Overview → State**. Use a private `profile.env` with the token from **Profile → AI agent** and `COZY_API_ORIGIN=https://cozy.marketmaking.tech`. [Set up Cozy](setup.md)
+2. Install the dependencies from the [repository root](../README.md#installation). In Codex, register the local stdio MCP in `observation` mode with the same token file. This mode requires the algorithm UUID and uses the existing token. In the examples below, `checkout` is the absolute path to the repository root.
 
 ```sh
 checkout=/absolute/path/to/cozy-trading-agent
-codex mcp add cozy-observation --env COZY_MCP_MODE=observation --env COZY_AGENT_ID=UUID_АГЕНТА -- \
+codex mcp add cozy-observation --env COZY_MCP_MODE=observation --env COZY_AGENT_ID=AGENT_UUID -- \
   /absolute/path/to/node --env-file="$HOME/.config/cozy/profile.env" \
   "${checkout}/agent-runtime/run-mcp.mjs"
 ```
 
-В Claude Code или Kimi Code зарегистрируй ту же команду и переменные окружения как локальный stdio MCP. Для веб-чата нужен удалённый MCP. [MCP в Codex](https://learn.chatgpt.com/docs/extend/mcp?surface=cli)
+In Claude Code or Kimi Code, register the same command and environment variables as a local stdio MCP. Web chat requires a remote MCP. [MCP in Codex](https://learn.chatgpt.com/docs/extend/mcp?surface=cli)
 
-## Один цикл
+## Run one cycle
 
-Поручение для уже подключённого клиента: «Сделай один цикл наблюдения по активной стратегии, запиши решение в Cozy и назови использованные выборки и метрики».
+Ask a connected client to “Run one observation cycle for the active strategy, record the decision in Cozy, and name the screeners and metrics you used.”
 
-1. Вызови `cozy_agent_context`. Он возвращает конфигурацию активной ревизии или сохранённый черновик, если активной ещё нет. `markets` содержит именованные выборки, а `market` повторяет первую для совместимости. Не анализируй её дважды. При необходимости используй `screener` по имени, `offset` для страницы или `symbol` для инструмента вне выдачи. Не совмещай `offset` с `symbol`. Прочитай только то, что нужно для решения по стратегии, и сохрани признак неполного охвата.
-2. Примени критерии и числовые параметры по их описаниям. Проверяй статус нужной метрики по символу и время источника. Отличай свежий ноль от отсутствующего или устаревшего значения. По тикерам из watchlist запрашивай свежие данные даже после их выпадения из выдачи. Не делай вывод о позиции на счёте по строке скринера.
-3. Сформулируй одно короткое решение. Если контекст вернул `observationTicket.id`, вызови `cozy_record_observation` с этим значением в поле `observationId`. Передай `action`, при необходимости `symbol`, `explanation` до 500 символов и изменения `watch.add` / `watch.remove`. Укажи источник и конкретную причину. Если билета нет, не подставляй выдуманный ID и не заявляй, что журнал обновлён.
-4. Проверь подтверждение `recordedAt`. В Cozy решение видно в «Журнале», отслеживаемые тикеры и время добавления — в «Обзор → Состояние». Не выполняй бесконечные повторные вызовы в ручном чате в надежде, что он сам останется запущенным.
+1. Call `cozy_agent_context`. It returns the active revision’s configuration, or the saved draft if there is no active revision. `markets` contains the named screener results. `market` repeats the first set for compatibility, so analyze it only once. If needed, use `screener` to select by name, `offset` to page through results, or `symbol` to get data for an instrument outside the results. Use `offset` and `symbol` separately. Read only what the decision requires and retain any indication that coverage is incomplete.
+2. Apply the criteria and numeric parameters as described. Check each required metric’s status and source timestamp for that symbol. Distinguish a fresh zero from a missing or stale value. Keep requesting fresh data for watchlist symbols even after they leave the screener results. Use account data to establish whether a position exists.
+3. Write one short decision. If the context includes `observationTicket.id`, call `cozy_record_observation` with that value in `observationId`. Send `action`, `symbol` if needed, an `explanation` of up to 500 characters, and any `watch.add` / `watch.remove` changes. Name the source and give a specific reason. If there is no ticket, skip the write and tell the user the journal was not updated.
+4. Check for the `recordedAt` acknowledgement. In Cozy, find the decision in the **Journal**, and the watchlist symbols and timestamps in **Overview → State**. Use the continuous observer for repeated runs. A manual chat does not stay active on its own.
 
-`nextRequestAt` говорит, когда повторить запрос того же типа. `sessionObservation.nextAt` в контексте отдельно указывает самое раннее время следующей записи, если оно ещё ограничено. При `401` или `403` проверь актуальность токена и область доступа. При `409` перечитай ревизию и состояние, проверь расписание и конкурирующий наблюдатель. Не повторяй вслепую запись решения по неактуальному срезу.
+`nextRequestAt` tells you when to repeat a request of the same type. `sessionObservation.nextAt` separately gives the earliest time for the next journal entry if a write limit still applies. On `401` or `403`, check the token and its access scope. On `409`, reread the revision and state, check the schedule, and look for another observer. Verify a fresh snapshot before retrying a write.
 
-## Непрерывное наблюдение на Mac
+<a name="непрерывное-наблюдение-на-mac"></a>
 
-Локальный Pine передаёт свежие значения выбранных в стратегии индикаторов в контекст наблюдателя. Браузер можно закрыть, пока наблюдатель работает на Mac. [Настройка локального Pine](../pine-local/README.md)
+## Continuous observation on Mac
 
-Запусти наблюдатель из этого репозитория на Node.js 24 или новее. Он использует авторизацию локального Codex CLI. Укажи UUID алгоритма и тот же приватный `profile.env` с адресом Cozy и токеном из профиля.
+Local Pine adds fresh values for the strategy’s selected indicators to the observer’s context. You can close the browser while the observer runs on the Mac. [Set up local Pine](../pine-local/README.md)
+
+Run the observer from this repository with Node.js 24 or later. It uses your local Codex CLI sign-in. Supply the algorithm UUID and the same private `profile.env` with the Cozy origin and profile token.
 
 ```sh
 checkout=/absolute/path/to/cozy-trading-agent
-COZY_AGENT_ID=UUID_АГЕНТА node --env-file="$HOME/.config/cozy/profile.env" \
+COZY_AGENT_ID=AGENT_UUID node --env-file="$HOME/.config/cozy/profile.env" \
   "${checkout}/agent-runtime/run-session-observer.mjs"
 ```
 
-Адаптер `model-api-observe.mjs` нужен только для отдельного сценария наблюдения через совместимый API модели. Для него настрой адрес API, имя модели и ключ провайдера отдельно от токена Cozy. [Настройка адаптера](../agent-runtime/README.md#контракт-адаптера)
+Use `model-api-observe.mjs` only for observation through a compatible model API. Configure that adapter with the model API address, model name, and provider key separately from the Cozy token. [Configure the adapter](../agent-runtime/README.md#adapter-contract)
 
-В **«Обзор → Локальный Codex»** запусти наблюдение, если оно ещё не началось. Для пробного прогона добавь `--cycles 3` после имени скрипта. Это три подтверждённые записи в журнале. Для обычной работы убери флаг. Пока Mac включён, не спит и процесс работает, цикл не ограничен числом проверок. «Пауза» и «Остановить наблюдение» прекращают чтение рынка и запуски модели. Процесс продолжает читать команды, так что повторный запуск доступен из того же виджета. Долгое завершение анализа не означает, что настройки «Проверка» поменялись. Чтение рынка, служебная проверка команд и записи в журнал имеют разные расписания.
+In **Overview → Local Codex**, start observation if it has not started yet. For a test run, add `--cycles 3` after the script name to get three confirmed journal entries. Omit the flag for normal use. The loop can keep running while the Mac stays awake and the process is active. **Pause observation** and **Stop observation** stop market reads and model calls. The process keeps checking for commands so you can restart it from the same widget. A slow analysis leaves the **Check interval** setting in effect. Market reads, command checks, and journal writes follow separate schedules.
 
-Держи один локальный цикл на агента. Разовые записи через MCP конфликтуют с активной привязкой непрерывного процесса. Для чистого прогона и проверки расхода смотри [протокол эксперимента](token-efficiency.md).
+Keep one local loop per agent. One-off writes through MCP conflict with an active continuous observer. For a clean run and token measurement, follow the [experiment protocol](token-efficiency.md).
 
-### Если интегрируешься напрямую через HTTP
+### Integrate directly over HTTP
 
-Клиент передаёт токен из профиля в `Authorization: Bearer` для запросов под `/api/agent/v1/agents/{id}`. Запись и непрерывный цикл разрешены только алгоритму в режиме наблюдения. Обновление токена отзывает прежний доступ.
+The client sends the profile token in `Authorization: Bearer` on requests under `/api/agent/v1/agents/{id}`. Journal writes and the continuous loop are available only in observation mode. Replacing the token revokes the old one.
 
-| Маршрут | Назначение |
+| Route | Purpose |
 | --- | --- |
-| `GET /session-context` | Конфигурация, `revision`, `markets` / `market`, `watchlist`, время следующей проверки. HTTP также поддерживает `limit`, отдельно от запроса `symbol`. |
-| `POST /session-heartbeat` | Для непрерывного цикла привяжи UUID `runId`, обновляй heartbeat по ответу, учитывай `enabled` и `sessionLoop.version`. После остановки проверяй только команды. |
-| `POST /session-observation` | `observe` позволяет сохранить UUID решения, актуальную `revision`, действие и необязательные символ, объяснение, время среза и изменения watchlist. Для непрерывного процесса передай `loop: {runId, version}`. Повтор с тем же ID и неизменным содержанием идемпотентен. |
+| `GET /session-context` | Configuration, `revision`, `markets` / `market`, `watchlist`, and time of the next check. HTTP also supports `limit` separately from `symbol` queries. |
+| `POST /session-heartbeat` | Bind a `runId` UUID for the continuous loop. Schedule the next heartbeat from the response and respect `enabled` and `sessionLoop.version`. After stopping, only check for commands. |
+| `POST /session-observation` | `observe` allows you to save a decision UUID, current `revision`, action, and optional symbol, explanation, snapshot time, and watchlist changes. For a continuous process, pass `loop: {runId, version}`. Repeating a request with the same ID and unchanged content is idempotent. |
 
-Клиент MCP использует свой `observationTicket` для этой операции. При прямой интеграции используй HTTP-контракт рантайма, не пытайся передавать билет MCP как универсальное разрешение.
+The MCP client uses its own `observationTicket` for this operation. When integrating directly, follow the runtime’s HTTP contract. An MCP ticket applies only to the MCP operation.

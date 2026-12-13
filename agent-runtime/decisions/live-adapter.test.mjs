@@ -33,7 +33,8 @@ function fixture(t, options = {}) {
     marketFetch: options.marketFetch,
     createModel({ instructions, outputSchema, ...rest }) {
       creates++;
-      assert.deepEqual(outputSchema, decisionOutputSchema);
+      if (!options.inspectSchema) assert.deepEqual(outputSchema, decisionOutputSchema);
+      options.inspectSchema?.(outputSchema);
       assert.match(instructions, /entriesAllowed/);
       assert.equal('threadId' in rest, false);
       options.inspectModel?.(instructions, rest);
@@ -51,6 +52,93 @@ function fixture(t, options = {}) {
 }
 
 function warm(adapter) { adapter.sample({ context: context(stamp) }); }
+
+const restingConfig = { ...config, name: 'Пассивный вход',
+  customParameters: [{ name: 'AllowRestingLimits', value: 1 }] };
+const restingContext = (revision = 2, active = restingConfig) => ({ ...context(stamp, { revision }), config: active });
+const restingPosition = { ownerAgentId: agentId, symbol: 'ETHUSDT', positionIdx: 1, side: 'Buy', size: '4' };
+const restingAccount = { ready: true, environment: 'mainnet', positions: [restingPosition], orders: [] };
+const passiveEntry = { ...open, setup: null, requiredMetrics: ['current_price'],
+  limitOrder: { price: '9.5', quantity: '0.5', timeInForce: 'PostOnly' } };
+const passiveExit = { ...closing, limitOrder: { price: '10.5', timeInForce: 'GTC' } };
+
+test('offers resting limits only on an opted-in live revision and preserves verified entry terms', async (t) => {
+  const schemas = [];
+  let answer = passiveEntry;
+  const f = fixture(t, { inspectSchema: (schema) => schemas.push(schema), decide: () => answer });
+  const evaluate = (context) => f.adapter.decide({ context, entriesAllowed: true });
+
+  const result = await evaluate(restingContext());
+  assert.equal(result.action, 'open');
+  assert.deepEqual(result.limitOrder, { price: '9.5', quantity: '0.5', timeInForce: 'PostOnly' });
+  assert.equal(Object.isFrozen(result.limitOrder), true);
+  assert.equal(f.adapter.revalidateDecision(result), true);
+  assert(schemas[0].properties.action.enum.includes('reduce'));
+  assert(schemas[0].properties.limitOrder);
+
+  const disabled = restingContext(3, { ...restingConfig, customParameters: [{ name: 'AllowRestingLimits', value: 0 }] });
+  assert.equal((await evaluate(disabled)).action, 'wait');
+  assert.deepEqual(schemas[1], decisionOutputSchema);
+  answer = { ...open, setup: null, requiredMetrics: ['current_price'] };
+  assert.equal((await evaluate(disabled)).action, 'open');
+});
+
+test('requires a valid limit quantity for a reduce and keeps both exit decisions subject to market evidence', async (t) => {
+  let answer = { ...passiveExit, action: 'reduce', limitOrder: { ...passiveExit.limitOrder, quantity: '0.5' } };
+  const f = fixture(t, { inspectSchema() {}, decide: () => answer });
+  const evaluate = () => f.adapter.decide({ context: restingContext(), account: restingAccount, entriesAllowed: false });
+  const reduce = await evaluate();
+  assert.equal(reduce.action, 'reduce');
+  assert.deepEqual(reduce.limitOrder, { price: '10.5', quantity: '0.5', timeInForce: 'GTC' });
+  assert.equal(f.adapter.revalidateDecision(reduce), true);
+  answer = { ...passiveExit, action: 'reduce' };
+  assert.equal((await evaluate()).action, 'wait');
+  answer = { ...passiveExit, requiredMetrics: ['unknown_metric'] };
+  assert.equal((await evaluate()).action, 'wait');
+  answer = { ...passiveExit, orderId: null, limitOrder: { ...passiveExit.limitOrder, quantity: null } };
+  const close = await evaluate();
+  assert.equal(close.action, 'close');
+  assert.deepEqual(close.limitOrder, { price: '10.5', timeInForce: 'GTC' });
+  assert.equal(f.adapter.revalidateDecision(close), true);
+});
+
+test('can select only its exact working order for cancellation without market evidence', async (t) => {
+  const own = { ...restingPosition, orderId: 'own-limit', open: true, reduceOnly: false,
+    price: '9.5', timeInForce: 'PostOnly', quantity: '0.5', filledQuantity: '0.1', remainingQuantity: '0.4',
+    orderLinkId: 'internal-link', decisionId: 'internal-decision' };
+  const foreign = { ...own, orderId: 'foreign-limit', ownerAgentId: 'other-agent' };
+  const managedManually = { ...own, orderId: 'manual-limit', positionIdx: 2, side: 'Sell' };
+  const legacy = { ...own, orderId: 'older-order', timeInForce: undefined };
+  const account = { ...restingAccount, ready: false, ordersReady: true, orders: [own, foreign, managedManually, legacy] };
+  const strategyPreparation = buildStrategyPreparation({ metrics: ['current_price'], historySamples: 0 },
+    { agentId, revision: 2, config: restingConfig });
+  let requestedOrderId = own.orderId;
+  const f = fixture(t, { strategyPreparation, inspectSchema() {}, decide: () => ({
+    action: 'cancel', symbol: 'ETHUSDT', screener: null, direction: null, setup: null, requiredMetrics: [],
+    limitOrder: null, orderId: requestedOrderId, reason: 'Лимитка больше не нужна',
+  }) });
+  const evaluate = (accountAsOfMs = stamp, accountSnapshot = account) => f.adapter.decide({
+    context: { agentId, revision: 2, config: restingConfig }, entriesAllowed: false,
+    account: accountSnapshot, accountAsOfMs, manualScopes: [{ symbol: 'ETHUSDT', positionIdx: 2 }],
+  });
+
+  const result = await evaluate();
+  assert.equal(result.action, 'cancel');
+  assert.equal(result.orderId, 'own-limit');
+  assert.equal(result.positionIdx, 1);
+  assert.deepEqual(f.calls[0].input.workingOrders, [
+    { orderId: 'own-limit', symbol: 'ETHUSDT', positionIdx: 1, side: 'Buy', reduceOnly: false,
+      price: '9.5', timeInForce: 'PostOnly', quantity: '0.5', filledQuantity: '0.1', remainingQuantity: '0.4' },
+  ]);
+  assert.deepEqual(f.calls[0].input.screeners, []);
+  assert.deepEqual(f.calls[0].input.positions, []);
+  requestedOrderId = 'foreign-limit';
+  assert.equal((await evaluate()).action, 'wait');
+  requestedOrderId = 'own-limit';
+  assert.equal((await evaluate(stamp - 5_001)).action, 'wait');
+  assert.equal((await evaluate(stamp, { ...account, ordersReady: false })).action, 'wait');
+  assert.equal(f.calls.length, 2);
+});
 
 const countertrendConfig = { ...config, name: 'Индюк 1',
   customParameters: [{ name: 'MinEntryDeviationPct', value: 2 }, { name: 'RecoveryTargetPct', value: 70 }] };

@@ -14,6 +14,22 @@ const build = (fetchImpl, options = {}) =>
   createBybitV5({ environment: 'testnet', apiKey, apiSecret, fetchImpl, now: () => time, ...options });
 const signature = (input) => createHmac('sha256', apiSecret).update(`${time}${apiKey}5000${input}`).digest('hex');
 
+test('reads the signed perpetual price limit behavior without changing account settings', async () => {
+  let lpaPerp = true;
+  const v5 = build(async (url, init) => {
+    assert.equal(new URL(url).pathname, '/v5/account/user-setting-config');
+    assert.equal(new URL(url).search, '');
+    assert.equal(init.method, 'GET');
+    assert.equal(init.headers['X-BAPI-SIGN'], signature(''));
+    return response({ lpaPerp, lpaSpot: false, smpType: 0 });
+  });
+  assert.deepEqual(await v5.getTradeBehaviour(), { lpaPerp: true });
+  lpaPerp = false;
+  assert.deepEqual(await v5.getTradeBehaviour(), { lpaPerp: false });
+  lpaPerp = 'true';
+  await assert.rejects(v5.getTradeBehaviour(), BybitRequestError);
+});
+
 test('signs the enrolled official regional origin, refusing custom origins and Testnet overrides', async () => {
   const origin = 'https://api.bybit.eu';
   const v5 = build(async (url, init) => {

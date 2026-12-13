@@ -413,6 +413,151 @@ function brokerFixture() {
 const hardLimits = { maxLossUsdt: 2, maxHoldSeconds: 30 };
 function enableRisk(wire) { Object.assign(wire.context.config.limits, hardLimits); }
 
+const restingLimit = { price: '9.75', quantity: '1', timeInForce: 'PostOnly' };
+const restingEntry = { ownerAgentId: agentId, symbol: 'BTCUSDT', positionIdx: 0, orderId: 'limit-entry',
+  open: true, intent: 'entry', reduceOnly: false, remainingNotionalUsdt: '9.75', timeInForce: 'PostOnly' };
+
+test('a custom strategy sends the explicit limit terms and the broker authorizes the exact notional', async (t) => {
+  const { start } = await fixture(t);
+  const { broker, account, calls } = brokerFixture();
+  broker.submit = async ({ intent, authorize }) => {
+    authorize(account, { entryNotionalUsdt: '9.75' });
+    calls.push(intent);
+  };
+  const decision = { ...openDecision, limitOrder: restingLimit };
+  const { runtime, wire } = await start(agentId, { decide: async () => decision, broker });
+  wire.context.config.limits.maxTotalNotionalUsdt = 10;
+  await sync(runtime);
+  await runtime.cycle();
+  assert.deepEqual(calls, [{ action: 'open', symbol: 'BTCUSDT', positionIdx: 0, side: 'Buy',
+    notionalUsdt: 20, limitOrder: restingLimit }]);
+
+  wire.context.config.limits.maxTotalNotionalUsdt = 9;
+  await runtime.cycle();
+  assert.equal(calls.length, 1);
+  assert.equal(wire.events.at(-1)?.reason, 'limitReached');
+
+  wire.context.config.limits.maxTotalNotionalUsdt = 10;
+  broker.submit = async ({ authorize }) => {
+    authorize();
+    assert.fail('Exact sizing must be attested by the broker before dispatch');
+  };
+  await runtime.cycle();
+  assert.equal(wire.events.at(-1)?.reason, 'accountUncertain');
+});
+
+test('strategy cancellation reaches only its own working limit order and is allowed during entry pause', async (t) => {
+  const { start } = await fixture(t);
+  const { broker, account, calls } = brokerFixture();
+  account.orders = [restingEntry, { ...restingEntry, orderId: 'manual-entry', ownerAgentId: otherAgentId }];
+  broker.cancelOrder = async ({ order, operationId: id, authorize }) => {
+    authorize();
+    calls.push({ order, id });
+    return { status: 'cancelled' };
+  };
+  let orderId = 'manual-entry';
+  const { runtime, wire } = await start(agentId, { broker,
+    decide: () => ({ action: 'cancel', symbol: 'BTCUSDT', positionIdx: 0, orderId }) });
+  wire.enabled = false;
+  await sync(runtime);
+  await runtime.cycle();
+  assert.equal(calls.length, 0);
+
+  orderId = restingEntry.orderId;
+  account.ready = false;
+  account.ordersReady = true;
+  await runtime.cycle();
+  assert.deepEqual(calls.map(({ order }) => order), [restingEntry]);
+  assert.equal(wire.events.at(-1)?.status, 'cancelled');
+  assert.equal(wire.events.at(-1)?.decisionId, calls[0].id);
+});
+
+test('risk supervision withdraws agent-owned resting entries when new entries pause', async (t) => {
+  const { start } = await fixture(t);
+  const { broker, account, calls } = brokerFixture();
+  account.orders = [restingEntry, { ...restingEntry, orderId: 'limit-take-profit', intent: 'exit', reduceOnly: true },
+    { ...restingEntry, orderId: 'manual-entry', ownerAgentId: otherAgentId }];
+  broker.cancelOrder = async ({ order, authorize }) => {
+    authorize();
+    calls.push(order.orderId);
+    return { status: 'cancelled' };
+  };
+  const { runtime, wire } = await start(agentId, { broker, enforceRisk: true, decide: () => ({ action: 'wait' }) });
+  enableRisk(wire);
+  await sync(runtime);
+  await runtime.superviseRisk();
+  assert.deepEqual(calls, []);
+
+  wire.enabled = false;
+  wire.version += 1;
+  await sync(runtime);
+  await runtime.superviseRisk();
+  assert.deepEqual(calls, ['limit-entry']);
+  assert.equal(wire.events.at(-1)?.status, 'cancelled');
+});
+
+test('a blocked protective exit does not strand a paused entry in another slot', async (t) => {
+  const { start } = await fixture(t);
+  const { broker, account, calls } = brokerFixture();
+  account.orders = [restingEntry];
+  account.positions = [{ ownerAgentId: agentId, symbol: 'ETHUSDT', positionIdx: 0, side: 'Buy',
+    size: '1', notionalUsdt: '10', unrealizedPnlUsdt: '-2', openedAtMs: baseTime - 1000 }];
+  broker.submit = async ({ intent, authorize, report }) => {
+    authorize();
+    calls.push(intent.symbol);
+    await report({ status: 'rejected' });
+  };
+  broker.cancelOrder = async ({ order, authorize }) => {
+    authorize();
+    calls.push(order.orderId);
+    return { status: 'cancelled' };
+  };
+  const { runtime, wire } = await start(agentId, { broker, enforceRisk: true, decide: () => ({ action: 'wait' }) });
+  enableRisk(wire);
+  wire.enabled = false;
+  await sync(runtime);
+  await runtime.superviseRisk();
+  assert.deepEqual(calls, ['ETHUSDT', 'limit-entry']);
+});
+
+test('the bundled strategy sends a reduce-only limit after active revision opt-in', async (t) => {
+  const { start } = await fixture(t);
+  const { broker, account, calls } = brokerFixture();
+  account.positions = [{ ownerAgentId: agentId, symbol: 'BTCUSDT', positionIdx: 0, size: '2', side: 'Buy',
+    notionalUsdt: '20', unrealizedPnlUsdt: '0', openedAtMs: baseTime - 1000 }];
+  const proposal = { action: 'reduce', symbol: 'BTCUSDT', screener: 'Скринер', direction: 'long',
+    requiredMetrics: ['delta_mp'], limitOrder: restingLimit };
+  const { runtime, wire } = await start(agentId, { broker, liveDecisions: true, enforceRisk: true,
+    decide: () => proposal, revalidateDecision: () => true });
+  enableRisk(wire);
+  await sync(runtime);
+  await runtime.superviseRisk();
+  await runtime.cycle();
+  assert.equal(calls.length, 0);
+
+  wire.context.revision += 1;
+  wire.context.config.customParameters = [{ name: 'AllowRestingLimits', value: 1, description: 'Working Bybit limit orders' }];
+  await sync(runtime);
+  await runtime.superviseRisk();
+  await runtime.cycle();
+  assert.deepEqual(calls, [{ action: 'reduce', symbol: 'BTCUSDT', positionIdx: 0, reduceOnly: true, limitOrder: restingLimit }]);
+});
+
+test('a custom resting exit cannot target a replacement position in the same slot', async (t) => {
+  const { start } = await fixture(t);
+  const { broker, account, calls } = brokerFixture();
+  const position = { ownerAgentId: agentId, symbol: 'BTCUSDT', positionIdx: 0, side: 'Buy', size: '1',
+    notionalUsdt: '10', openedAtMs: baseTime - 1000 };
+  account.positions = [position];
+  broker.snapshot = async ({ scope }) => scope ? { ...account, positions: [{ ...position, side: 'Sell' }] } : account;
+  const { runtime, wire } = await start(agentId, { broker,
+    decide: () => ({ action: 'close', symbol: 'BTCUSDT', positionIdx: 0, limitOrder: restingLimit }) });
+  await sync(runtime);
+  await runtime.cycle();
+  assert.deepEqual(calls, []);
+  assert.equal(wire.events.at(-1)?.reason, 'accountUncertain');
+});
+
 function mockLiveDecisionDeadline(t) {
   const timeout = AbortSignal.timeout;
   const deadline = new AbortController();
@@ -1355,6 +1500,18 @@ test('preview forces observe even when the server fixture supplies trade and use
   await runtime.processOperations();
   assert.deepEqual(wire.results.map(({ status }) => status), ['acknowledged', 'completed']);
   assert.deepEqual(wire.results.at(-1).result.decision, { action: 'open', symbol: 'BTCUSDT', reason: 'Fixture matched' });
+});
+
+test('preview rejects a cancellation with a server-supported operation result', async (t) => {
+  const { start } = await fixture(t);
+  const { runtime, wire } = await start(agentId, {
+    decide: () => ({ action: 'cancel', symbol: 'BTCUSDT', positionIdx: 0, orderId: 'limit-entry' }),
+  });
+  wire.operations.push({ id: operationId, type: 'preview', status: 'pending', revision: 1 });
+  await sync(runtime);
+  await runtime.processOperations();
+  assert.deepEqual(wire.results.map(({ status }) => status), ['acknowledged', 'failed']);
+  assert.equal(wire.results.at(-1)?.result.decision, undefined);
 });
 
 test('owner cancellation works without trade permission and never repeats an interrupted intervention', async (t) => {

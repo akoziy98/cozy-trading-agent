@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 import { z } from 'zod';
 import { marketScopes, readContextBody, screenerKey, screenerName } from './agent-market-context.mjs';
@@ -7,6 +7,7 @@ import { collectDynamicsMarket } from './decisions/dynamics-market.mjs';
 import { assessPositionRisk, readPositionRiskLimits } from './decisions/position-risk.mjs';
 import { readExecutionSettings } from './execution-settings.mjs';
 import { CozyRateLimitError, readCozyRateLimit, retryDelay } from './cozy-rate-limit.mjs';
+import { allowsRestingLimits, readLimitOrder, restingTimeInForce } from './limit-order.mjs';
 
 const HEARTBEAT_MS = 3_000;
 const CONTROL_POLL_MS = 2_000;
@@ -19,7 +20,8 @@ const RISK_AGE_MS = 5_000;
 const LIVE_MODEL_MS = 30_000;
 const SYMBOL = /^[A-Z0-9]{1,32}USDT$/;
 const ORDER_ID = /^[A-Za-z0-9_-]+$/;
-const ACTIONS = ['wait', 'hold', 'open', 'reduce', 'close'];
+const SUBMIT_ACTIONS = ['open', 'reduce', 'close'];
+const ACTIONS = ['wait', 'hold', ...SUBMIT_ACTIONS, 'cancel'];
 const OPERATIONS = ['preview', 'cancelEntries', 'stop', 'takeover', 'handback'];
 const TRADE_STATUSES = ['accepted', 'partial', 'filled', 'uncertain', 'rejected', 'cancelled'];
 const SOURCE_AGE_MS = { prices: 5_000, price_window: 5_000, frequency_feature: 5_000, liquidations: 60_000, balance: 60_000 };
@@ -34,6 +36,9 @@ const tradeAuthorizationPayload = z.object({
 const sameAck = (left, right) => left?.commandVersion === right.commandVersion &&
   left?.globalPauseVersion === right.globalPauseVersion && left?.revision === right.revision;
 const sameScope = (left, right) => Boolean(left && right && left.symbol === right.symbol && left.positionIdx === right.positionIdx);
+const samePosition = (expected, current) => sameScope(expected, current) && expected.ownerAgentId === current.ownerAgentId &&
+  ['Buy', 'Sell'].includes(expected.side) && expected.side === current.side &&
+  (expected.openedAtMs === undefined || expected.openedAtMs === current.openedAtMs);
 const hasScope = (value) => SYMBOL.test(value?.symbol) && [0, 1, 2].includes(value?.positionIdx);
 const shortText = (value) => typeof value === 'string' ? value.replaceAll('\0', '').slice(0, 500) : undefined;
 const journalSecret = /cozy_agent_[A-Za-z0-9_-]{20,}|\b(?:sk|sess)-[A-Za-z0-9_-]{16,}|(?:api[_ -]?(?:key|secret)|password|token)\s*[:=]\s*["']?[A-Za-z0-9_./+\-=]{12,}|\bBearer\s+[A-Za-z0-9_./+\-=]{12,}/iu;
@@ -96,11 +101,17 @@ function readDecision(value) {
   if (value.requiredMetrics !== undefined && (!Array.isArray(value.requiredMetrics) ||
       value.requiredMetrics.length > 32 || value.requiredMetrics.some((metric) => typeof metric !== 'string')))
     throw new Error('Invalid strategy metric requirements');
-  if (['open', 'reduce', 'close'].includes(value.action) && !hasScope(value)) throw new Error('Invalid strategy position scope');
+  if ((SUBMIT_ACTIONS.includes(value.action) || value.action === 'cancel') && !hasScope(value))
+    throw new Error('Invalid strategy position scope');
+  if (value.action === 'cancel' && !validId(value.orderId, 64)) throw new Error('Invalid strategy order ID');
   if (value.action === 'open' && (!['Buy', 'Sell'].includes(value.side) ||
       (value.positionIdx === 1 && value.side !== 'Buy') || (value.positionIdx === 2 && value.side !== 'Sell')))
     throw new Error('Invalid strategy entry side');
-  return value;
+  if (value.limitOrder === undefined) return value;
+  const limitOrder = readLimitOrder(value.limitOrder);
+  if (!SUBMIT_ACTIONS.includes(value.action) || !limitOrder || (value.action === 'reduce' && !limitOrder.quantity))
+    throw new Error('Invalid strategy limit order');
+  return { ...value, limitOrder };
 }
 
 function leaseDeadline(response, sentAt, previousAck, acknowledgement) {
@@ -154,6 +165,17 @@ function formatRiskNotional(value) {
 const isOpenPosition = (position) => riskNumber(position.size) !== 0;
 const isEntryOrder = (order) => order.open !== false && order.reduceOnly !== true;
 const entryScopeKey = ({ symbol, positionIdx }) => `${symbol}:${positionIdx}`;
+const isOwnedResting = (order, agentId) => order?.ownerAgentId === agentId && order.open === true &&
+  hasScope(order) && validId(order.orderId, 64) && restingTimeInForce.includes(order.timeInForce);
+const hasVerifiedOrders = (account) => (account?.ready === true || account?.ordersReady === true) && Array.isArray(account.orders);
+
+function reconciliationEventId({ decisionId, orderId, status, filledQuantity }) {
+  const hash = createHash('sha256').update(JSON.stringify([decisionId, orderId, status, filledQuantity])).digest();
+  hash[6] = (hash[6] & 15) | 0x40;
+  hash[8] = (hash[8] & 63) | 0x80;
+  const id = hash.subarray(0, 16).toString('hex');
+  return `${id.slice(0, 8)}-${id.slice(8, 12)}-${id.slice(12, 16)}-${id.slice(16, 20)}-${id.slice(20)}`;
+}
 
 function hasAccountRows(account) {
   return Array.isArray(account?.positions) && Array.isArray(account?.orders) &&
@@ -180,7 +202,7 @@ function entrySlotReason(account, config, agentId) {
   if (occupied >= limit) return `Лимит слотов исчерпан. Занято ${occupied} из ${limit}.`;
 }
 
-function authorizeAccount(account, config, intent, agentId, planned) {
+function authorizeAccount(account, config, intent, agentId, planned, preparing = false) {
   if (account?.ready !== true)
     throw new TradeBlocked('accountUncertain', 'Брокер не подтвердил актуальный снимок счёта.');
   if (account.environment !== config.environment)
@@ -221,10 +243,16 @@ function authorizeAccount(account, config, intent, agentId, planned) {
   const limit = riskNotional(maxTotalNotionalUsdt, false);
   if (!(target > 0n) || !(limit > 0n) || !Number.isSafeInteger(maxPositions) || maxPositions <= 0 || scopes.size > maxPositions)
     throw new TradeBlocked('limitReached', 'Новый вход не укладывается в настроенные лимиты объёма или числа позиций.');
+  if (planned === undefined && intent.limitOrder) {
+    // Preliminary account checks run before the broker has priced the exact quantity.
+    if (!preparing) throw new TradeBlocked('accountUncertain', 'Брокер не подтвердил номинал лимитной заявки.');
+    if (intent.limitOrder.quantity !== undefined) return;
+  }
   const amount = planned === undefined ? target : riskNotional(planned?.entryNotionalUsdt);
   if (!(amount > 0n)) throw new TradeBlocked('accountUncertain', 'Брокер не подтвердил номинал подготовленной заявки.');
   if (total + amount > limit) {
-    const newOrder = planned !== undefined && amount > target ? 'После округления до минимума Bybit заявке нужно до' : 'Новой заявке нужно до';
+    const newOrder = planned !== undefined && amount > target && !intent.limitOrder
+      ? 'После округления до минимума Bybit заявке нужно до' : 'Новой заявке нужно до';
     throw new TradeBlocked('limitReached',
       `${newOrder} ${formatRiskNotional(amount)} USDT. Уже занято ${formatRiskNotional(total)} USDT, общий лимит ${formatRiskNotional(limit)} USDT.`);
   }
@@ -363,7 +391,7 @@ export class AgentRuntime {
       this.#nextSample = now + this.#decisionInterval;
       void this.#sampleMarket(this.#control.revision).catch(() => this.#log('Cozy market sample unavailable'));
     }
-    const canCheckAccount = this.#adapter.liveDecisions && this.#adapter.accountRuleExits === true;
+    const canCheckAccount = this.#canCheckAccount();
     if (windowOpen && now >= this.#nextDecision && (canCheckAccount || now >= this.#marketRetryUntil) &&
         this.#control?.revision && now < this.#pollDeadline) {
       this.#nextDecision = now + this.#decisionInterval;
@@ -558,7 +586,7 @@ export class AgentRuntime {
   }
 
   cycle() {
-    const canCheckAccount = this.#adapter.liveDecisions && this.#adapter.accountRuleExits === true;
+    const canCheckAccount = this.#canCheckAccount();
     if (this.#closed || !this.#entryWindowOpen() || this.#decisionTask || this.#operationTask ||
         !this.#control?.revision || (!canCheckAccount && this.#now() < this.#marketRetryUntil)) return;
     const revision = this.#control.revision;
@@ -575,6 +603,11 @@ export class AgentRuntime {
   #canTrade(revision) {
     return !this.#closed && this.#control?.revision === revision && !this.#stopped() &&
       this.#now() < Math.min(this.#pollDeadline, this.#tradeAuthorizationDeadline);
+  }
+
+  #canCheckAccount() {
+    return this.#adapter.liveDecisions && (this.#adapter.accountRuleExits === true ||
+      (this.#riskConfig?.revision === this.#control?.revision && allowsRestingLimits(this.#riskConfig?.config)));
   }
 
   #assertLiveWrite(revision, intent) {
@@ -616,6 +649,29 @@ export class AgentRuntime {
     return current.config;
   }
 
+  #snapshot(revision, config, scope) {
+    return this.#adapter.broker.snapshot({ config, ...(scope && { scope }), report: (event) =>
+      this.#recordTrade(event.revision ?? revision, event.decisionId, event.symbol, event, reconciliationEventId(event)) });
+  }
+
+  #withdrawalReason(revision, order) {
+    if (!this.#control.command.enabled || this.#control.globalPause.paused) return 'Новые входы на паузе.';
+    if (!this.#entryWindowOpen()) return 'Окно новых входов истекло.';
+    if (Number.isSafeInteger(order.revision) && order.revision !== revision) return 'Опубликована новая ревизия стратегии.';
+  }
+
+  async #withdrawRestingEntry(revision, config, account, closingScope) {
+    if (!this.#canTrade(revision) || this.#operationTask || !hasVerifiedOrders(account) ||
+        typeof this.#adapter.broker.cancelOrder !== 'function') return;
+    const order = account.orders.find((row) => isOwnedResting(row, this.#agentId) && row.reduceOnly === false &&
+      !sameScope(closingScope, row) && !this.#manualScopes.some((scope) => sameScope(scope, row)) && this.#withdrawalReason(revision, row));
+    if (!order) return;
+    await this.#cancelWorkingLimit(revision, config, {
+      action: 'cancel', symbol: order.symbol, positionIdx: order.positionIdx, orderId: order.orderId,
+      reason: this.#withdrawalReason(revision, order),
+    }, { canCancel: () => Boolean(this.#withdrawalReason(revision, order)) });
+  }
+
   async #superviseRisk(revision) {
     const config = await this.#readRuntimeConfig(revision);
     if (!config || !this.#canTrade(revision)) return;
@@ -626,18 +682,19 @@ export class AgentRuntime {
     }
     const observedAt = this.#now();
     const accountAsOfMs = this.#wallNow();
-    const account = await broker.snapshot({ config });
+    const account = await this.#snapshot(revision, config);
     if (!this.#canTrade(revision)) return;
     const assessment = this.#assess(config, account);
     this.#riskState = { revision, observedAt, accountAsOfMs, account, ...assessment };
-    if (!assessment.exits.length) return;
+    if (!assessment.exits.length) return this.#withdrawRestingEntry(revision, config, account);
     this.#decisionTask?.controller?.abort();
     // Let operator interventions take precedence for the same scope. The next
     // poll may attest a still-open remainder after a partial IOC.
     const queue = assessment.exits.filter((candidate) => !this.#operations.some(({ scope }) => sameScope(scope, candidate)));
     const last = queue.findIndex((candidate) => sameScope(candidate, this.#lastRiskExitScope));
     const exit = queue[(last + 1) % queue.length];
-    if (!exit || this.#operationTask || this.#now() - observedAt > RISK_AGE_MS) return;
+    if (!exit) return this.#withdrawRestingEntry(revision, config, account);
+    if (this.#operationTask || this.#now() - observedAt > RISK_AGE_MS) return;
     const { symbol, positionIdx, reason } = exit;
     this.#lastRiskExitScope = { symbol, positionIdx };
     const id = randomUUID();
@@ -650,17 +707,18 @@ export class AgentRuntime {
     const recorded = this.#journal(revision, { id, kind: 'decision', status: 'close', symbol, reason, explanation }).catch(() => {});
     try {
       this.#assertLiveWrite(revision, intent);
-      const prepared = await broker.snapshot({ config, scope: { symbol, positionIdx } });
+      const prepared = await this.#snapshot(revision, config, { symbol, positionIdx });
       const authorize = (current = prepared) => {
         this.#assertLiveWrite(revision, intent);
         authorizeAccount(current, config, intent, this.#agentId);
         if (!this.#assess(config, current).exits.some((row) => sameScope(row, intent))) throw new TradeBlocked('riskDataUnavailable');
       };
       authorize();
-      await broker.submit({ intent, config, decisionId: id, authorize, ...(onTiming && { onTiming }),
+      await broker.submit({ intent, config, revision, decisionId: id, authorize, ...(onTiming && { onTiming }),
         report: async (result) => { await recorded; await this.#recordTrade(revision, id, symbol, result); } });
     } catch (error) { await recorded; await this.#recordTradeFailure(revision, id, symbol, error); }
     finally { await recorded; }
+    await this.#withdrawRestingEntry(revision, config, account, intent);
   }
 
   async #exactMarket(revision, source, symbol) {
@@ -724,12 +782,13 @@ export class AgentRuntime {
     if (this.#stopped()) return;
     const recent = this.#sample;
     const accountRuleExits = this.#adapter.accountRuleExits === true;
+    const canCheckAccount = this.#canCheckAccount();
     let sample;
     try { sample = this.#now() < this.#marketRetryUntil ? undefined :
       recent?.revision === revision && this.#now() - recent.requestedAt < 1_000 ? recent : await this.#sampleMarket(revision); }
-    catch (error) { if (!accountRuleExits) throw error; }
+    catch (error) { if (!canCheckAccount) throw error; }
     if (signal.aborted || !this.#entryWindowOpen()) return;
-    const config = sample?.context.config ?? (accountRuleExits && this.#riskConfig?.revision === revision ? this.#riskConfig.config : undefined);
+    const config = sample?.context.config ?? (canCheckAccount && this.#riskConfig?.revision === revision ? this.#riskConfig.config : undefined);
     if (!config) return;
     const context = sample?.context ?? { agentId: this.#agentId, revision, config };
     const risk = this.#currentRisk(revision);
@@ -765,20 +824,31 @@ export class AgentRuntime {
       }
       return;
     }
-    if (!['wait', 'hold', 'close', 'open'].includes(proposal?.action)) return;
+    if (!ACTIONS.includes(proposal?.action)) return;
     const { action, symbol, direction, screener, setup } = proposal;
+    if (proposal.limitOrder !== undefined || action === 'cancel' || action === 'reduce') {
+      if (!allowsRestingLimits(config)) return;
+    }
+    if (action === 'cancel') {
+      if (hasScope(proposal) && validId(proposal.orderId, 64) && proposal.limitOrder === undefined)
+        await this.#cancelWorkingLimit(revision, config, proposal, { signal });
+      return;
+    }
+    const limitOrder = proposal.limitOrder === undefined ? undefined : readLimitOrder(proposal.limitOrder);
+    if ((proposal.limitOrder !== undefined && (!limitOrder || !SUBMIT_ACTIONS.includes(action))) ||
+        (action === 'reduce' && !limitOrder?.quantity)) return;
     const reason = journalExplanation(proposal.reason);
     const explanation = slotLimit && (action === 'wait' || action === 'hold') ?
       [reason?.slice(0, 499 - slotLimit.length).trimEnd(), slotLimit].filter(Boolean).join(' ') : reason;
     const id = randomUUID();
-    const onTiming = ['open', 'close'].includes(action) && SYMBOL.test(symbol ?? '') ?
+    const onTiming = SUBMIT_ACTIONS.includes(action) && SYMBOL.test(symbol ?? '') ?
       this.#beginTradeTiming(revision, id, symbol, action) : undefined;
     await this.#journal(revision, {
       id, kind: 'decision', status: action, symbol: SYMBOL.test(symbol ?? '') ? symbol : undefined, reason: 'strategy',
       explanation: journalExplanation(explanation),
       ...modelTelemetry,
     });
-    if (!['open', 'close'].includes(action) || !SYMBOL.test(symbol ?? '') || !['long', 'short'].includes(direction)) return;
+    if (!SUBMIT_ACTIONS.includes(action) || !SYMBOL.test(symbol ?? '') || !['long', 'short'].includes(direction)) return;
     const broker = this.#adapter.broker;
     const desiredSide = direction === 'long' ? 'Buy' : 'Sell';
     const accountExit = accountRuleExits && action === 'close' && Array.isArray(proposal.requiredMetrics) &&
@@ -813,16 +883,18 @@ export class AgentRuntime {
         verifyDecision();
       }
       const verifyPineBeforeSending = action === 'open' && Array.isArray(config.customIndicators) && config.customIndicators.length > 0;
-      const matches = action === 'close' ? account?.positions?.filter((row) => row.ownerAgentId === this.#agentId &&
+      const matches = action !== 'open' ? account?.positions?.filter((row) => row.ownerAgentId === this.#agentId &&
         row.symbol === symbol && row.side === desiredSide && (!accountExit || sameScope(row, proposal))) : undefined;
       let scopeRejection;
-      const scope = action === 'close' ? (matches?.length === 1 ? matches[0] : undefined) :
-        await broker.resolveScope?.({ config, symbol, direction, onRejection: (detail) => { scopeRejection ??= detail; } });
+      const scope = action === 'open' ?
+        await broker.resolveScope?.({ config, symbol, direction, onRejection: (detail) => { scopeRejection ??= detail; } }) :
+        matches?.length === 1 ? matches[0] : undefined;
       if (!hasScope(scope) || scope.symbol !== symbol)
         throw new TradeBlocked('accountUncertain', scopeRejection ?? (action === 'open'
           ? 'Не удалось подтвердить режим и нужную сторону позиции по этому тикеру.'
           : 'Не найдена однозначно подтверждённая позиция агента для закрытия.'));
       const intent = { action, symbol, positionIdx: scope.positionIdx,
+        ...(limitOrder && { limitOrder }),
       ...(action === 'open' ? { side: desiredSide, notionalUsdt: config.limits.entryNotionalUsdt,
         ...(entryPriceDeltaPct !== undefined && { entryPriceDeltaPct }),
         ...(['continuation', 'reversal'].includes(setup) && { entrySetup: setup }) } : {
@@ -830,19 +902,20 @@ export class AgentRuntime {
       }) };
       this.#assertLiveWrite(revision, intent);
       const preparedAtMs = this.#wallNow();
-      const prepared = await broker.snapshot({ config, scope: { symbol, positionIdx: scope.positionIdx } });
+      const prepared = await this.#snapshot(revision, config, { symbol, positionIdx: scope.positionIdx });
       let submissionAtMs;
       // The adapter anchors ordinary market freshness to the model's decision time.
       // An entry with Pine also requires the retained indicator configuration and candle to be current at submission.
-      const authorize = (current = prepared, planned) => {
+      const checkAuthorization = (current, planned, preparing) => {
         if (signal.aborted || !this.#entryWindowOpen())
           throw new TradeBlocked('tradeNotAuthorized', 'Решение отменено или истекло торговое окно.');
         this.#assertLiveWrite(revision, intent);
         if (verifyPineBeforeSending) verifyDecision();
-        authorizeAccount(current, config, intent, this.#agentId, planned);
+        authorizeAccount(current, config, intent, this.#agentId, planned, preparing);
         if (action === 'open' && (!this.#assess(config, current).canOpen || this.#currentRisk(revision)?.exits.length))
           throw new TradeBlocked('riskDataUnavailable', 'Риск-контроль не разрешил новый вход при текущем состоянии счёта.');
-        if (action === 'close' && !current.positions.some((row) => sameScope(row, intent) && row.ownerAgentId === this.#agentId && row.side === desiredSide))
+        if (action !== 'open' && !current.positions.some((row) =>
+          limitOrder ? samePosition(scope, row) : sameScope(row, intent) && row.ownerAgentId === this.#agentId && row.side === desiredSide))
           throw new TradeBlocked('accountUncertain', 'Позиция агента для закрытия больше не подтверждается в снимке счёта.');
         if (accountExit) {
           let rejection;
@@ -853,10 +926,11 @@ export class AgentRuntime {
             throw new TradeBlocked('riskDataUnavailable', rejection ?? 'Cozy не подтвердил условие выхода по актуальным данным позиции.');
         }
       };
-      authorize();
+      checkAuthorization(prepared, undefined, true);
+      const authorize = (current = prepared, planned) => checkAuthorization(current, planned);
       submissionAtMs = this.#wallNow();
-      await broker.submit({ intent, config, decisionId: id, authorize, ...(onTiming && { onTiming }),
-        report: (result) => this.#recordTrade(revision, id, symbol, result) });
+      await broker.submit({ intent, config, revision, decisionId: id, authorize, ...(onTiming && { onTiming }),
+        report: (result) => this.#reportImmediateTrade(revision, id, symbol, result) });
     } catch (error) { await this.#recordTradeFailure(revision, id, symbol, error); }
   }
 
@@ -879,14 +953,21 @@ export class AgentRuntime {
     return emit;
   }
 
-  async #recordTrade(revision, decisionId, symbol, { status, orderId, orderLinkId, explanation }) {
+  #reportImmediateTrade(revision, decisionId, symbol, result) {
+    const eventId = result.filledQuantity !== undefined && validId(result.orderId, 64) ?
+      reconciliationEventId({ ...result, decisionId }) : undefined;
+    return this.#recordTrade(revision, decisionId, symbol, result, eventId);
+  }
+
+  async #recordTrade(revision, decisionId, symbol, { status, orderId, orderLinkId, explanation }, eventId) {
     if (!TRADE_STATUSES.includes(status)) throw new Error('Invalid exchange report');
     const detail = journalExplanation(explanation);
     const failure = ['rejected', 'uncertain'].includes(status);
     if (detail && !failure) this.#log(`Bybit ${symbol} ${status}. ${detail}`);
-    await this.#journal(revision, { kind: 'trade', status, symbol, decisionId,
+    const delivered = await this.#journal(revision, { ...(eventId && { id: eventId }), kind: 'trade', status, symbol, decisionId,
       orderId: validId(orderId, 64), orderLinkId: validId(orderLinkId, 36),
       ...(failure && { explanation: detail }) });
+    if (eventId && !delivered) throw new Error('Bybit reconciliation event was not delivered');
   }
 
   async #recordTradeFailure(revision, decisionId, symbol, error) {
@@ -909,7 +990,8 @@ export class AgentRuntime {
       this.#nextDecision = requestedAt + this.#decisionInterval;
     }
     const broker = this.#adapter.broker;
-    const account = broker?.environment === config.environment ? await broker.snapshot?.({ config }) : undefined;
+    const account = broker?.environment === config.environment && typeof broker.snapshot === 'function' ?
+      await this.#snapshot(revision, config) : undefined;
     const bySymbol = new Map();
     const marketForSymbol = async (symbol, screener) => {
       if (!SYMBOL.test(symbol)) throw new Error('Invalid Cozy market symbol');
@@ -932,6 +1014,10 @@ export class AgentRuntime {
     }));
     const id = randomUUID();
     const { action, symbol, positionIdx, screener } = decision;
+    if (action === 'cancel') {
+      await this.#cancelWorkingLimit(revision, config, decision);
+      return;
+    }
     const source = (screener !== undefined || scopes.length === 1) ? findScope(scopes, screener) : undefined;
     const candidate = source?.market.rows.find((row) => row.symbol === symbol);
     const additional = source && bySymbol.get(symbolSourceKey(source, symbol));
@@ -953,9 +1039,12 @@ export class AgentRuntime {
       explanation: journalExplanation(decision.reason),
       ...(Number.isFinite(observedAt) && observedAt <= this.#wallNow() ? { observedAt: new Date(observedAt).toISOString() } : {}),
     });
-    if (!['open', 'reduce', 'close'].includes(action) || config.mode !== 'trade') return;
+    if (!SUBMIT_ACTIONS.includes(action) || config.mode !== 'trade') return;
+    const fixedExit = action !== 'open' && decision.limitOrder !== undefined;
+    const intendedPosition = fixedExit && account?.ready === true && Array.isArray(account.positions) && account.positions.find((row) =>
+      row.ownerAgentId === this.#agentId && sameScope(row, decision));
     let preparedAccount;
-    const authorize = (currentAccount = preparedAccount, planned) => {
+    const checkAuthorization = (currentAccount, planned, preparing) => {
       const now = this.#now();
       if (this.#closed || this.#control.revision !== revision || this.#stopped() ||
           this.#manualScopes.some((scope) => sameScope(scope, decision)) ||
@@ -965,23 +1054,58 @@ export class AgentRuntime {
       if (now >= this.#tradeAuthorizationDeadline) throw new TradeBlocked('tradeNotAuthorized');
       if (now >= this.#pollDeadline) throw new TradeBlocked('entryPaused');
       if (action === 'open' && now >= this.#leaseDeadline) throw new TradeBlocked('entryPaused');
-      authorizeAccount(currentAccount, config, decision, this.#agentId, planned);
+      authorizeAccount(currentAccount, config, decision, this.#agentId, planned, preparing);
+      if (fixedExit && (!intendedPosition || !currentAccount.positions.some((row) => samePosition(intendedPosition, row)))) {
+        throw new TradeBlocked('accountUncertain', 'Позиция агента для лимитного выхода изменилась во время подготовки заявки.');
+      }
       if (action === 'open' && this.#adapter.enforceRisk && !this.#assess(config, currentAccount).canOpen)
         throw new TradeBlocked('riskDataUnavailable');
       if (!source || (action === 'open' && !candidate) || [...metrics].some((metric) => !observations?.row ||
           freshObservation(observations.market, observations.row, metric, this.#now() - observations.time) === undefined))
         throw new TradeBlocked('dataStale');
     };
-    const report = (result) => this.#recordTrade(revision, id, symbol, result);
+    const authorize = (currentAccount = preparedAccount, planned) => checkAuthorization(currentAccount, planned);
+    const report = (result) => this.#reportImmediateTrade(revision, id, symbol, result);
     try {
       if (broker?.environment !== config.environment || typeof broker.submit !== 'function' || typeof broker.snapshot !== 'function')
         throw new TradeBlocked('accountUncertain');
-      preparedAccount = await broker.snapshot({ config, scope: { symbol, positionIdx } });
-      authorize();
+      preparedAccount = await this.#snapshot(revision, config, { symbol, positionIdx });
+      checkAuthorization(preparedAccount, undefined, true);
       await broker.submit({ intent: {
         action, symbol, positionIdx,
+        ...(decision.limitOrder && { limitOrder: decision.limitOrder }),
         ...(action === 'open' ? { side: decision.side, notionalUsdt: config.limits.entryNotionalUsdt } : { reduceOnly: true }),
-      }, config, decisionId: id, authorize, report });
+      }, config, revision, decisionId: id, authorize, report });
+    } catch (error) {
+      await this.#recordTradeFailure(revision, id, symbol, error);
+    }
+  }
+
+  async #cancelWorkingLimit(revision, config, decision, { signal, canCancel = () => true } = {}) {
+    if (config.mode !== 'trade') return;
+    const { symbol, positionIdx, orderId } = decision;
+    const broker = this.#adapter.broker;
+    const id = randomUUID();
+    const explanation = journalExplanation(decision.reason);
+    await this.#journal(revision, { id, kind: 'decision', status: 'hold', symbol, reason: 'strategy',
+      explanation: journalExplanation([`Отмена активной лимитной заявки ${orderId}.`, explanation].filter(Boolean).join(' ')) });
+    try {
+      if (broker?.environment !== config.environment || typeof broker.snapshot !== 'function' || typeof broker.cancelOrder !== 'function')
+        throw new TradeBlocked('accountUncertain');
+      const authorize = () => {
+        if (signal?.aborted || !canCancel()) throw new TradeBlocked('tradeNotAuthorized');
+        this.#assertLiveWrite(revision, decision);
+      };
+      authorize();
+      const account = await this.#snapshot(revision, config, { symbol, positionIdx });
+      const orders = hasVerifiedOrders(account) && account.orders.filter((order) => order.orderId === orderId &&
+        sameScope(order, decision) && isOwnedResting(order, this.#agentId));
+      if (account?.environment !== config.environment || orders?.length !== 1)
+        throw new TradeBlocked('accountUncertain', 'Не подтверждена активная лимитная заявка, которой управляет агент.');
+      authorize();
+      const outcome = await broker.cancelOrder({ order: orders[0], operationId: id, config, revision, authorize });
+      if (!['cancelled', 'filled', 'uncertain', 'rejected'].includes(outcome?.status)) throw new Error('Invalid cancellation outcome');
+      await this.#reportImmediateTrade(revision, id, symbol, { ...outcome, orderId, orderLinkId: orders[0].orderLinkId });
     } catch (error) {
       await this.#recordTradeFailure(revision, id, symbol, error);
     }
@@ -1069,6 +1193,7 @@ export class AgentRuntime {
       });
       const { action, symbol, reason } = readDecision(this.#adapter.liveDecisions && ['wait', 'hold'].includes(proposal?.action)
         ? { action: proposal.action, symbol: proposal.symbol ?? undefined, reason: proposal.reason } : proposal);
+      if (action === 'cancel') throw new TradeBlocked('Отмена заявки доступна в торговом цикле.');
       return operationState('completed', undefined, { decision: { action, symbol, reason: shortText(reason) } });
     }
     const broker = this.#adapter.broker;
@@ -1089,11 +1214,12 @@ export class AgentRuntime {
       if (config.mode !== 'trade' || broker?.environment !== config.environment || typeof broker.cancelEntry !== 'function')
         throw new TradeBlocked('Trading broker is unavailable for this environment');
       const account = await broker.snapshot({ config });
-      if (!account?.ready || account.environment !== config.environment || !Array.isArray(account.orders))
+      if (!hasVerifiedOrders(account) || account.environment !== config.environment)
         throw new TradeBlocked('Account state needs reconciliation');
       const entries = account.orders.filter((order) => order.ownerAgentId === this.#agentId && order.intent === 'entry' &&
         order.reduceOnly === false && order.open === true && SYMBOL.test(order.symbol) &&
         (validId(order.orderId, 64) || validId(order.orderLinkId, 36)));
+      if (!account.ready && !entries.length) throw new TradeBlocked('Account state needs reconciliation');
       if (entries.length > 100) throw new TradeBlocked('Too many working entries for one operation');
       const orders = [];
       let uncertain = false;
@@ -1101,7 +1227,9 @@ export class AgentRuntime {
         let outcome;
         try {
           authorize();
-          outcome = await broker.cancelEntry({ order: structuredClone(order), operationId: id, config, authorize });
+          const request = { order: structuredClone(order), operationId: id, config, authorize };
+          if (account.ready) outcome = await broker.cancelEntry(request);
+          else if (isOwnedResting(order, this.#agentId)) outcome = await broker.cancelOrder?.(request);
           if (!outcome || !/^[A-Za-z0-9_-]{1,40}$/.test(outcome.status)) throw new Error('Invalid cancellation outcome');
           uncertain ||= !['cancelled', 'filled'].includes(outcome.status);
         } catch {
@@ -1143,8 +1271,10 @@ export class AgentRuntime {
       await this.#request('/journal', { runId: this.#store.runId, events: [{
         id: randomUUID(), occurredAt: new Date(this.#wallNow()).toISOString(), revision, ...event,
       }] });
+      return true;
     } catch {
       this.#log('Cozy journal event was not delivered');
+      return false;
     }
   }
 }

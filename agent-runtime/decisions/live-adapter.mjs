@@ -1,9 +1,10 @@
 import { createCodexDecisionTransport } from '../codex-session-observer.mjs';
+import { allowsRestingLimits, limitDecimalPattern, readLimitOrder } from '../limit-order.mjs';
 import { attachLocalPine, collectLocalPine, isCurrentPineCandle } from '../local-pine-observation.mjs';
 import { uuid } from '../state.mjs';
 import { countertrendExit } from './countertrend-exit.mjs';
 import { cozyMarketTools, createCozyMarketTools } from './cozy-market-tools.mjs';
-import { countertrendDecisionInstructions, createDecisionCore, decisionInstructions, decisionOutputSchema, marketDecisionInstructions, readEntryPriceDeviation, recheckDecisionFreshness, rejectEntryRecheck, validateDecision } from './decision-core.mjs';
+import { countertrendDecisionInstructions, createDecisionCore, decisionInstructions, decisionOutputSchema, marketDecisionInstructions, readEntryPriceDeviation, recheckDecisionFreshness, rejectEntryRecheck, restingDecisionOutputSchema, validateDecision } from './decision-core.mjs';
 import { compactPreparedDecision, matchesStrategyPreparation, maxPreparedInputBytes, readCountertrendPolicy, readReversalEntryCriteria } from './strategy-preparation.mjs';
 
 const liveInstructions = [
@@ -14,20 +15,33 @@ const liveInstructions = [
   'Apply the strategy criteria to those values. Keep requiredMetrics limited to the screener market metrics. Use only the current turn’s Pine values.',
 ].join(' ');
 
+const restingInstructions = [
+  'Use limitOrder only if the active strategy calls for an explicit limit. Set it to null for an ordinary open or close.',
+  'Use decimal strings for price and quantity. Use only a price and quantity supported by the active strategy and supplied evidence.',
+  'Choose PostOnly when the strategy requires maker execution. GTC can execute immediately and its remainder remains active.',
+  'Set quantity to null for configured entry sizing or for a full close. For a partial exit use reduce, an explicit quantity, and the same fresh evidence and direction required for close.',
+  'Use cancel only when the strategy calls for cancelling an exact order from workingOrders. Copy its symbol and orderId, use null for screener, direction, setup and limitOrder, and use an empty requiredMetrics array. Set orderId to null for all other actions.',
+].join(' ');
+
 const maxModelInputBytes = 512 * 1024;
 const maxPineValueAgeMs = 90_000;
 const maxExitAccountAgeMs = 5_000;
 const symbolPattern = /^[A-Z0-9]{1,32}USDT$/u;
+const orderIdPattern = /^[A-Za-z0-9_-]{1,64}$/u;
+const maxWorkingOrders = 100;
 const indicatorRefs = (config) => Array.isArray(config?.customIndicators) ? config.customIndicators : [];
 const sameScope = (left, right) => left?.symbol === right?.symbol && left?.positionIdx === right?.positionIdx;
 const decisionScope = (screener, symbol) => `${screener}\0${symbol}`;
+const isDecimal = (value) => typeof value === 'string' && limitDecimalPattern.test(value);
 
 function defaultModel(options) {
   const { COZY_CODEX_COMMAND: codexCommand, COZY_CODEX_MODEL: model, COZY_CODEX_EFFORT: effort } = process.env;
   return createCodexDecisionTransport({ ...options, codexCommand, model, effort });
 }
 
-const freeze = (decision) => Object.freeze({ ...decision, requiredMetrics: Object.freeze([...decision.requiredMetrics]) });
+const freeze = (decision) => Object.freeze({ ...decision, requiredMetrics: Object.freeze([...decision.requiredMetrics]),
+  ...(decision.limitOrder && { limitOrder: Object.freeze(decision.limitOrder) }),
+});
 const wait = (reason) => freeze({ action: 'wait', symbol: null, screener: null, direction: null, setup: null, requiredMetrics: [], reason });
 const noEvidence = wait('Недостаточно подтверждённых данных');
 const skipped = wait('Торговое предложение сейчас не запрашивается');
@@ -44,10 +58,38 @@ const preparationEvidenceMissing = wait('Модель сослалась на м
 const entryDeviationUnavailable = wait('Скринер не подтвердил отклонение цены, необходимое для выбранной стороны входа.');
 const countertrendNoExit = wait('Условия выхода по позиции сейчас не подтверждены.');
 
-function readyExitAccount(account, environment, accountAsOfMs, nowMs) {
-  return account?.ready === true && account.environment === environment && Array.isArray(account.positions) &&
+function freshAccount(account, environment, accountAsOfMs, nowMs) {
+  return account?.environment === environment &&
     Number.isSafeInteger(accountAsOfMs) && accountAsOfMs > 0 && Number.isSafeInteger(nowMs) &&
     nowMs >= accountAsOfMs && nowMs - accountAsOfMs <= maxExitAccountAgeMs;
+}
+
+function readyExitAccount(account, environment, accountAsOfMs, nowMs) {
+  return account?.ready === true && Array.isArray(account.positions) && freshAccount(account, environment, accountAsOfMs, nowMs);
+}
+
+function projectWorkingOrders({ account, environment, accountAsOfMs, nowMs, agentId, manualScopes }) {
+  if ((account?.ready !== true && account?.ordersReady !== true) || !freshAccount(account, environment, accountAsOfMs, nowMs) ||
+      !Array.isArray(account.orders) || !Array.isArray(manualScopes)) return [];
+  const duplicates = new Set();
+  const seen = new Set();
+  for (const order of account.orders) {
+    if (seen.has(order?.orderId)) duplicates.add(order?.orderId);
+    seen.add(order?.orderId);
+  }
+  const orders = [];
+  for (const order of account.orders) {
+    if (orders.length >= maxWorkingOrders) break;
+    if (order?.ownerAgentId !== agentId || order.open !== true || !symbolPattern.test(order.symbol ?? '') ||
+        ![0, 1, 2].includes(order.positionIdx) || !['Buy', 'Sell'].includes(order.side) || typeof order.reduceOnly !== 'boolean' ||
+        typeof order.orderId !== 'string' || !orderIdPattern.test(order.orderId) || duplicates.has(order.orderId) ||
+        manualScopes.some((scope) => sameScope(scope, order))) continue;
+    const { orderId, symbol, positionIdx, side, reduceOnly, price, quantity, timeInForce, filledQuantity, remainingQuantity } = order;
+    const terms = readLimitOrder({ price, quantity, timeInForce });
+    if (!terms?.quantity || !isDecimal(filledQuantity) || !isDecimal(remainingQuantity)) continue;
+    orders.push({ orderId, symbol, positionIdx, side, reduceOnly, ...terms, filledQuantity, remainingQuantity });
+  }
+  return orders;
 }
 
 const pct = new Intl.NumberFormat('ru-RU', { maximumFractionDigits: 4 });
@@ -103,11 +145,11 @@ export function createAdapter({ agentId } = {}, {
     : countertrendPrepared ? countertrendDecisionInstructions : decisionInstructions;
   const shutdown = new AbortController();
   const prepared = new WeakMap();
-  let latestRevision, pending, model, modelWithPine, modelChange, closing, lastCountertrendExit;
+  let latestRevision, pending, model, modelWithPine, modelWithRestingLimits, modelChange, closing, lastCountertrendExit;
   let modelConnectionLost = false;
   let reportModelRecovery = false;
 
-  function build({ context, account, nowMs }) {
+  function build({ context, account, nowMs, workingOrders }) {
     if (shutdown.signal.aborted || context?.agentId !== agentId || !Number.isSafeInteger(context?.revision) || context.revision < 1 ||
         context.config?.mode !== 'trade' || (latestRevision !== undefined && context.revision < latestRevision)) return undefined;
     if (context.revision !== latestRevision) {
@@ -115,13 +157,13 @@ export function createAdapter({ agentId } = {}, {
       pending?.abort.abort();
       if (!indicatorRefs(context.config).length) readStrategyPine?.clear?.();
     }
-    try { return core.build({ context, account, agentId, nowMs }); }
+    try { return core.build({ context, account, agentId, nowMs, workingOrders }); }
     catch { return undefined; }
   }
 
-  async function getModel(withPine, signal) {
+  async function getModel(withPine, withRestingLimits, signal) {
     const disconnected = modelConnectionLost || model?.disconnected === true;
-    if (model && modelWithPine === withPine && !disconnected) return model;
+    if (model && modelWithPine === withPine && modelWithRestingLimits === withRestingLimits && !disconnected) return model;
     if (disconnected) reportModelRecovery = true;
     const previous = model;
     model = undefined;
@@ -129,7 +171,9 @@ export function createAdapter({ agentId } = {}, {
     modelChange = (async () => {
       await previous?.close();
       if (signal.aborted) return undefined;
-      const created = await createModel({ instructions: `${baseInstructions} ${liveInstructions}`, outputSchema: decisionOutputSchema,
+      const instructions = [baseInstructions, liveInstructions, ...(withRestingLimits ? [restingInstructions] : [])].join(' ');
+      const created = await createModel({ instructions,
+        outputSchema: withRestingLimits ? restingDecisionOutputSchema : decisionOutputSchema,
         ...(withMarketTools && { tools: cozyMarketTools }),
         ...(onUsage && { onUsage }) });
       if (!created || typeof created.decide !== 'function' || typeof created.close !== 'function') return undefined;
@@ -139,6 +183,7 @@ export function createAdapter({ agentId } = {}, {
       }
       model = created;
       modelWithPine = withPine;
+      modelWithRestingLimits = withRestingLimits;
       return created;
     })();
     try { return await modelChange; }
@@ -195,7 +240,11 @@ export function createAdapter({ agentId } = {}, {
     async decide({ purpose = 'live', context, account, accountAsOfMs, manualScopes = [], entriesAllowed, signal, onModelStart, onModelUsage } = {}) {
       if (shutdown.signal.aborted || signal?.aborted || purpose !== 'live') return skipped;
       const at = now();
-      const sample = build({ context, account, nowMs: at });
+      const withRestingLimits = allowsRestingLimits(context?.config);
+      const workingOrders = withRestingLimits ? projectWorkingOrders({
+        account, environment: context.config.environment, accountAsOfMs, nowMs: at, agentId, manualScopes,
+      }) : undefined;
+      const sample = build({ context, account, nowMs: at, workingOrders });
       if (pending) return skipped;
       if (!sample && latestRevision !== context?.revision) return noEvidence;
       if (!context?.config || context.agentId !== agentId || context.config.mode !== 'trade') return noEvidence;
@@ -215,7 +264,7 @@ export function createAdapter({ agentId } = {}, {
       const evidence = { ...sample.evidence, allowReversal: Boolean(reversalEntryCriteria) };
       const references = indicatorRefs(context.config);
       const withPine = references.length > 0;
-      const allowEntry = entriesAllowed === true;
+      const allowEntry = entriesAllowed === true && sample.evidence.samples.size > 0;
       const turn = { abort: new AbortController() };
       let turnSignal;
       try { turnSignal = AbortSignal.any([shutdown.signal, turn.abort.signal, ...(signal ? [signal] : [])]); }
@@ -224,12 +273,12 @@ export function createAdapter({ agentId } = {}, {
       let transport;
       const task = (async () => {
         if (turnSignal.aborted) return undefined;
-        // The core projection is bounded and does not contain account credentials, IDs or arbitrary state.
+        // The projection carries verified scope and order references without account credentials or arbitrary state.
         const fullInput = { ...sample.input, entriesAllowed: allowEntry, ...(reversalEntryCriteria && { reversalEntryCriteria }) };
         const modelInput = strategyPreparation ? compactPreparedDecision(fullInput, strategyPreparation) : fullInput;
         if (!modelInput) return { failure: preparationTooLarge };
         let receipt;
-        if (withPine) {
+        if (withPine && sample.evidence.samples.size) {
           const pineInput = { ...modelInput, watchlist: modelInput.positions };
           const collected = await collectLocalPine(pineInput, { agentId, signal: turnSignal,
             readPine: (request, options) => readStrategyPine?.({ ...request, revision, references }, options),
@@ -244,13 +293,13 @@ export function createAdapter({ agentId } = {}, {
           receipt = collected.response;
         }
         if (strategyPreparation) {
-          if (!modelInput.entriesAllowed && !modelInput.positions.length) {
+          if (!modelInput.entriesAllowed && !modelInput.positions.length && !modelInput.workingOrders?.length) {
             return { failure: allowEntry ? pineUnavailable : entryBlocked };
           }
           if (Buffer.byteLength(JSON.stringify(modelInput)) > maxPreparedInputBytes) return { failure: preparationTooLarge };
         }
         if (turnSignal.aborted) return undefined;
-        transport = await getModel(withPine, turnSignal);
+        transport = await getModel(withPine, withRestingLimits, turnSignal);
         if (!transport || turnSignal.aborted) return undefined;
         if (onModelAttempt) {
           try { void Promise.resolve(onModelAttempt()).catch(() => undefined); }
@@ -287,7 +336,7 @@ export function createAdapter({ agentId } = {}, {
       if (outcome.raw?.action === 'open' && outcome.raw.setup === 'reversal' && !evidence.allowReversal) return reversalDisabled;
       const checked = validateDecision(outcome.raw, evidence);
       if (!checked) return invalid;
-      if (countertrend && checked.action === 'close') return countertrendNoExit;
+      if (countertrend && ['close', 'reduce'].includes(checked.action)) return countertrendNoExit;
       const disclosed = outcome.disclosedMetrics.get(decisionScope(checked.screener, checked.symbol));
       if (strategyPreparation && checked.requiredMetrics.some((metric) => !strategyPreparation.metrics.includes(metric) && !disclosed?.has(metric))) {
         return preparationEvidenceMissing;
@@ -309,7 +358,7 @@ export function createAdapter({ agentId } = {}, {
         pine = { ...row, receipt: outcome.receipt };
         if (!pineStillCurrent(pine, outcome.decisionAtMs)) return pineUnavailable;
       }
-      if (withPine) checked.reason = ['ready', 'partial'].includes(outcome.pine?.status)
+      if (withPine && checked.action !== 'cancel') checked.reason = ['ready', 'partial'].includes(outcome.pine?.status)
         ? 'Модель оценила стратегию с локальными значениями кастомных индикаторов.'
         : 'Модель оценила стратегию. Свежие значения кастомных индикаторов недоступны.';
       if (reportModelRecovery) {
@@ -317,7 +366,7 @@ export function createAdapter({ agentId } = {}, {
         reportModelRecovery = false;
       }
       const result = freeze(checked);
-      if (['open', 'close'].includes(result.action)) prepared.set(result, {
+      if (['open', 'reduce', 'close'].includes(result.action)) prepared.set(result, {
         revision, evidence, signal: turnSignal, decisionAtMs: outcome.decisionAtMs, pine,
       });
       return result;

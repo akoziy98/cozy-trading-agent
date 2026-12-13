@@ -3,16 +3,18 @@ name: analyze-trades
 description: Analyze a completed Cozy Trading strategy run, reconcile Bybit fills with agent entry, hold and exit decisions, diagnose failures, and propose testable edits to Strategy settings. Use for post-trade review, not for launching or changing live trading.
 ---
 
-# Разбор торгов Cozy
+# Review Cozy trades
 
-Скилл разбирает завершённые прогоны алгоритмов в Cozy и сверяет записи журнала с исполнениями Bybit. [Платформа Cozy](https://cozy.marketmaking.tech/)
+[Русский](SKILL.ru.md)
 
-Цель — восстановить фактические сделки и решения, отделить ошибки исполнения от недостатков стратегии и предложить изменения, которые можно проверить на повторе данных. Работа только на чтение. Не запускай агента, не меняй настройки, доступы и ордера ради разбора.
+Review completed Cozy algorithm runs and reconcile journal entries against Bybit fills. [Cozy platform](https://cozy.marketmaking.tech/)
 
-1. Закрепи алгоритм, ревизию, интервал с часовым поясом и границы реального прогона. Получи использованный текст стратегии, критерии, параметры, скринеры и лимиты. Не подставляй текущую ревизию вместо старой. Если окно не указано, начни с последнего завершённого прогона названного алгоритма и явно укажи это.
-2. Запусти [выгрузку журнала Cozy и истории Bybit через API](references/bybit-export.md) за окно и до момента сверки поздних закрытий. Сопоставь записи по `orderId` и `orderLinkId`. Посчитай полностью и частично исполненные заявки, закрытые эпизоды, остаток позиции и PnL отдельно. Включи все торговавшиеся тикеры, а неисполненные попытки вынеси отдельно. Если API недоступен или выгрузка неполная, явно укажи пробел. Скриншот не является источником биржевой сверки.
-3. Прочитай [методику и правила сверки](references/methodology.md). Разбери каждый эпизод по входу, удержанию и выходу. Проверь, что модель действительно видела в момент решения, а не что стало известно после него. Отдельно укажи, какие альтернативы наблюдались и какие из них нельзя подтвердить по доступным данным.
-4. Отнеси проблему к стратегии, модели, данным, рантайму, коннектору или бирже только там, где есть основание. Отдельно покажи предусмотренные блокировки и отмены, которые сами по себе не ошибки. Сверь суммы по тикерам с итогом прогона.
-5. Дай готовый текст для полей «Описание», «Критерий входа» и «Критерий выхода». Параметрам укажи имя, единицу, значение и объяснение. Отличай настройки стратегии от изменений кода, которые нужны для жёстких стопов, таймеров или новых метрик. Отметь, что проверено на данных, а что предлагается как гипотеза. Не применяй правки без отдельной задачи.
+Reconstruct actual trades and decisions, identify whether problems came from execution or strategy, and propose changes that can be tested on a replay. Use read-only access for the review. Launching an agent or changing settings, access, or orders requires a separate task.
 
-В результате отдельно сохрани отчёт и данные для проверки. Удобный минимум — сводка всех сделок, хронология входа, удержания и выхода по каждому эпизоду, полный журнал решений и черновик стратегии. Не складывай данные реальных прогонов в папку навыка. Не выгружай ключи, полный архив Codex или данные чужих позиций.
+1. Identify the algorithm, revision, review interval with its time zone, and actual start and end of the run. Retrieve the strategy text, criteria, parameters, screeners, and limits used for that revision. If the user leaves the window unspecified, use the named algorithm's last completed run and state that choice.
+2. Run the [API export for the Cozy journal and Bybit history](references/bybit-export.md) for the run window and through the cutoff for checking late closes. Match records by `orderId` and `orderLinkId`. Report fully filled and partially filled orders, closed position episodes, remaining position size, and PnL separately. Include every traded symbol and report unfilled attempts separately. Identify any gaps if the API is unavailable or the export is incomplete. Use exchange records to verify fills.
+3. Read the [review methodology and reconciliation rules](references/methodology.md). Review entry, holds, and exit for each episode. Verify the information available to the model at decision time. Identify observable alternatives and mark those the available data cannot confirm.
+4. Attribute a problem to the strategy, model, data, runtime, connector, or exchange only when the evidence supports it. Identify expected guardrail blocks and cancellations separately. Reconcile per-symbol totals to the run total.
+5. Provide ready-to-use wording for **Description**, **Entry criteria**, and **Exit criteria**. For each parameter, specify its name, unit, value, and rationale. Identify which proposals are strategy settings and which require code changes, such as hard stops, timers, or new metrics. Mark changes tested on data and hypotheses for replay. Apply edits only on a separate request.
+
+Save the report separately from the verification data. Include a summary of all trades, an entry, hold, and exit timeline for each episode, a complete decision journal, and a draft strategy. Keep real-run data outside the skill directory. Limit exports to review data and exclude keys, complete Codex archives, and unrelated positions.

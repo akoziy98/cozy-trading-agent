@@ -1,3 +1,5 @@
+import { readLimitOrder } from '../../agent-runtime/limit-order.mjs';
+
 const QUOTE = 10n ** 18n;
 const BPS = 10_000n;
 const SYMBOL = /^[A-Z0-9]{1,32}USDT$/;
@@ -5,13 +7,14 @@ const LINK_ID = /^[A-Za-z0-9_-]{1,36}$/;
 const SIDES = ['Buy', 'Sell'];
 const errors = Object.freeze({
   invalid: 'Invalid Bybit order input.',
-  action: 'Only opens and explicit full closes are supported.',
+  action: 'Only opens, full closes, and explicit limit reductions are supported.',
   mode: 'Order scope does not match the confirmed Bybit position mode.',
   market: 'A tradable linear USDT perpetual and its matching quote are required.',
   decimal: 'An order input has an invalid decimal value.',
   account: 'Verified account state and scope ownership are required.',
-  direction: 'The order conflicts with the existing position direction or working entry.',
-  close: 'A full close requires a single owned position with no competing working entry.',
+  direction: 'The order conflicts with the existing position or working order.',
+  close: 'The exit requires a single owned position with no competing working order.',
+  limitOrder: 'Invalid explicit limit-order terms.',
   profitExit: 'The current book cannot confirm a full close at the requested net return.',
   price: 'No eligible limit price is available within the price bounds.',
   quantity: 'Order quantity does not meet the limit-order size and step rules.',
@@ -72,6 +75,7 @@ function readAccountScope(account, config, intent, indices) {
   }
   const positions = [];
   const entryOrders = [];
+  let hasExitOrder = false;
   for (const row of account.positions) {
     if (!row || typeof row !== 'object') reject('account');
     if (row.symbol !== symbol) continue;
@@ -86,11 +90,15 @@ function readAccountScope(account, config, intent, indices) {
     if (!order || typeof order !== 'object') reject('account');
     if (order.symbol !== symbol || order.open === false) continue;
     if (!indices.includes(order.positionIdx)) reject('mode');
-    if (order.positionIdx !== positionIdx || order.reduceOnly === true) continue;
+    if (order.positionIdx !== positionIdx) continue;
+    if (order.reduceOnly === true) {
+      hasExitOrder = true;
+      continue;
+    }
     if (order.open !== true || order.reduceOnly !== false || order.intent !== 'entry') reject('account');
     entryOrders.push(order);
   }
-  return { positions, entryOrders };
+  return { positions, entryOrders, hasExitOrder };
 }
 
 function readMarket(instrument, ticker, symbol) {
@@ -179,27 +187,37 @@ function planProfitLimit({ terms, position, market, side, slipPrice, ticker, tak
 export function planOrderWithRisk(input) {
   if (!input || typeof input !== 'object') reject('invalid');
   const { intent, config, account, instrument, ticker, positionMode, slippageBps, orderLinkId, agentId, takerFeeRate } = input;
-  if (intent?.action !== 'open' && intent?.action !== 'close') reject('action');
+  if (!['open', 'close', 'reduce'].includes(intent?.action)) reject('action');
   const { action, symbol, positionIdx } = intent;
+  const limitOrder = readLimitOrder(intent.limitOrder);
+  if (intent.limitOrder !== undefined && (!limitOrder || intent.profitExit !== undefined)) reject('limitOrder');
+  if (action === 'reduce' && !limitOrder) reject('action');
   if (typeof symbol !== 'string' || !SYMBOL.test(symbol) || config?.mode !== 'trade' ||
       !['mainnet', 'testnet'].includes(config.environment) || typeof agentId !== 'string' || !agentId ||
       typeof orderLinkId !== 'string' || !LINK_ID.test(orderLinkId) || !Number.isSafeInteger(slippageBps) ||
       slippageBps < 0 || slippageBps >= Number(BPS)) reject('invalid');
   const indices = positionModeIndices(positionMode);
   if (!indices.includes(positionIdx)) reject('mode');
-  const { positions, entryOrders } = readAccountScope(account, config, intent, indices);
-  const closing = action === 'close';
+  const { positions, entryOrders, hasExitOrder } = readAccountScope(account, config, intent, indices);
+  const closing = action !== 'open';
+  const timeInForce = limitOrder?.timeInForce ?? 'IOC';
   let side;
-  let qty;
+  let qty = limitOrder?.quantity === undefined ? undefined : decimal(limitOrder.quantity);
   let entryNotionalUsdt;
   let profitExitQuote;
   if (closing) {
-    if (positions.length !== 1 || positions[0].ownerAgentId !== agentId || entryOrders.length > 0) reject('close');
-    side = positions[0].side === 'Buy' ? 'Sell' : 'Buy';
-    qty = positions[0].size;
+    const [position] = positions;
+    if (positions.length !== 1 || position.ownerAgentId !== agentId || entryOrders.length > 0 ||
+        (limitOrder && hasExitOrder)) reject('close');
+    side = position.side === 'Buy' ? 'Sell' : 'Buy';
+    if (action === 'reduce' ? qty === undefined || qty >= position.size : qty !== undefined && qty !== position.size) {
+      reject('quantity');
+    }
+    qty ??= position.size;
   } else {
     side = intent.side;
     if (!matchesPositionSide(positionIdx, side) || intent.reduceOnly === true || intent.profitExit !== undefined) reject('mode');
+    if (limitOrder && (positions.length > 0 || entryOrders.length > 0 || hasExitOrder)) reject('direction');
     if (positions.length > 1 || [...positions, ...entryOrders].some((row) => row.ownerAgentId !== agentId || row.side !== side)) {
       reject('direction');
     }
@@ -209,10 +227,16 @@ export function planOrderWithRisk(input) {
   const { bid, ask, minPrice, maxPrice, tick, minQty, maxQty, step, minNotional } = market;
   const bps = BigInt(slippageBps);
   const askCap = ask * (BPS + bps);
-  const bidFloor = bid * (BPS - bps);
-  const rateStep = tick * BPS;
-  let price = (side === 'Buy' ? askCap / rateStep : (bidFloor + rateStep - 1n) / rateStep) * tick;
-  if (price < minPrice || price > maxPrice || (side === 'Buy' ? price < ask : price > bid)) reject('price');
+  let price;
+  if (limitOrder) {
+    price = decimal(limitOrder.price);
+  } else {
+    const rateStep = tick * BPS;
+    const ticks = side === 'Buy' ? askCap / rateStep : ceilDiv(bid * (BPS - bps), rateStep);
+    price = ticks * tick;
+    if (side === 'Buy' ? price < ask : price > bid) reject('price');
+  }
+  if (price < minPrice || price > maxPrice || price % tick !== 0n) reject('price');
 
   if (closing && intent.profitExit !== undefined) {
     ({ limitPrice: price, profitExitQuote } = planProfitLimit({
@@ -220,20 +244,23 @@ export function planOrderWithRisk(input) {
     }));
   }
 
-  if (!closing) {
+  const minimumQuotePrice = side === 'Buy' && timeInForce !== 'PostOnly' ? min(ask, price) : price;
+  // Taker sells can fill above their limit. Reserve against the current upper
+  // quote envelope as well as the stated limit if the order can take liquidity.
+  const sizingPrice = side === 'Sell' && timeInForce !== 'PostOnly' ? max(askCap, price * BPS) : price * BPS;
+  if (qty === undefined) {
     const budget = decimal(intent.notionalUsdt);
     if (budget > decimal(config.limits?.entryNotionalUsdt)) reject('notional', 'entryLimit');
-    // For a sell, the floor is not the highest possible fill. Size against the
-    // upper currently observed quote envelope instead of borrowing room from it.
-    const sizingPrice = side === 'Buy' ? price * BPS : askCap;
     const targetSteps = budget * QUOTE * BPS / (sizingPrice * step);
-    const minimumQuotePrice = side === 'Buy' ? ask : price;
     const minimumSteps = max(ceilDiv(minQty, step), ceilDiv(minNotional * QUOTE, minimumQuotePrice * step));
     qty = max(targetSteps, minimumSteps) * step;
-    entryNotionalUsdt = formatDecimal(ceilDiv(qty * sizingPrice, QUOTE * BPS));
   }
   if (qty < minQty || qty > maxQty || qty % step !== 0n) reject('quantity');
-  const body = { category: 'linear', symbol, side, positionIdx, orderType: 'Limit', timeInForce: 'IOC',
+  if (!closing) {
+    if (qty * minimumQuotePrice < minNotional * QUOTE) reject('notional', 'exchangeMinimum');
+    entryNotionalUsdt = formatDecimal(ceilDiv(qty * sizingPrice, QUOTE * BPS));
+  }
+  const body = { category: 'linear', symbol, side, positionIdx, orderType: 'Limit', timeInForce,
     price: formatDecimal(price), qty: formatDecimal(qty), reduceOnly: closing, orderLinkId };
   return { body, ...(entryNotionalUsdt === undefined ? {} : { entryNotionalUsdt }),
     ...(profitExitQuote === undefined ? {} : { profitExitQuote }) };

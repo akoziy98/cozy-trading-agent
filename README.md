@@ -1,12 +1,16 @@
 # Cozy Trading Agent
 
-Локальный комплект для работы ИИ-агента с платформой Cozy. MCP подключает чат к стратегиям, скринерам и журналу. Рантайм выполняет наблюдение по расписанию и может торговать через локальный брокер Bybit после допуска владельца. Скилл объясняет агенту, как пользоваться этими инструментами. [Открыть Cozy](https://cozy.marketmaking.tech) · [Рантайм и MCP](agent-runtime/README.md) · [Скилл](SKILL.md)
+[Русский](README.ru.md)
 
-Стандартная установка работает с публичным Cozy. Для разработки пилота локального Pine используется соседний репозиторий терминала. [Pine на компьютере пользователя](pine-local/README.md)
+A local toolkit for running AI agents on Cozy. MCP connects a chat client to strategies, screeners, and the journal. The runtime can observe the market on a schedule and trade through the local Bybit broker with owner approval. The skill teaches the agent how to use these tools. [Open Cozy](https://cozy.marketmaking.tech) · [Runtime and MCP](agent-runtime/README.md) · [Skill](SKILL.md)
 
-## Установка
+The standard installation works with the public Cozy service. Development on the local Pine pilot uses the adjacent terminal repository. [Run Pine locally](pine-local/README.md)
 
-Склонируйте этот репозиторий и выполните команды в его корне. Нужен Node.js 24 или новее.
+<a name="установка"></a>
+
+## Installation
+
+Clone this repository and run the commands from its root. Use Node.js 24 or later.
 
 ```sh
 git clone https://github.com/akoziy98/cozy-trading-agent.git
@@ -15,9 +19,9 @@ npm ci
 checkout="$(pwd -P)"
 ```
 
-Команда `npm test` проверяет установку на имитациях Cozy и Bybit.
+Run `npm test` to verify the installation against simulated Cozy and Bybit services.
 
-Сохраните [пример окружения](.env.example) в приватном файле вне репозитория. Эти команды оставят существующий файл на месте.
+Save the [environment template](.env.example) to a private file outside this repository. The commands below preserve an existing file.
 
 ```sh
 mkdir -p "$HOME/.config/cozy"
@@ -28,38 +32,42 @@ fi
 chmod 600 "$profile"
 ```
 
-Войдите в Cozy и откройте **«Профиль → ИИ-агент»**. Запишите токен аккаунта в `profile.env` как `COZY_MCP_TOKEN`. Для публичного Cozy укажите `COZY_API_ORIGIN=https://cozy.marketmaking.tech` без пути. Зарегистрируйте MCP с абсолютными путями к Node.js, файлу окружения и скрипту. [Подключение MCP](references/setup.md)
+Sign in to Cozy and open **Profile → AI agent**. Add the account token to `profile.env` as `COZY_MCP_TOKEN`. For the public service, set `COZY_API_ORIGIN=https://cozy.marketmaking.tech` without a path. Register the MCP server with absolute paths to Node.js, the environment file, and the script. [Connect MCP](references/setup.md)
 
-Для анализа через локальный Codex нужен установленный и уже авторизованный Codex, отдельный ключ модели не нужен. Если вместо него используется необязательный адаптер наблюдения через API модели, ему отдельно нужны адрес API, имя модели и ключ провайдера. [Адаптер наблюдения](agent-runtime/README.md#контракт-адаптера)
+Local analysis uses the existing Codex sign-in. The optional model API observation adapter requires its own API URL, model name, and provider key. [Observation adapter](agent-runtime/README.md#adapter-contract)
 
-Если хотите вызывать инструкции как скилл Codex, добавьте ссылку на репозиторий. Для работы MCP и рантайма эта ссылка не нужна. Выполните команды ниже, если скилл с таким именем ещё не установлен.
+If the skill is missing from Codex, link the repository using the commands below. The link is optional for MCP and the runtime.
 
 ```sh
 mkdir -p "${CODEX_HOME:-$HOME/.codex}/skills"
 ln -s "$checkout" "${CODEX_HOME:-$HOME/.codex}/skills/cozy-trading-agent"
 ```
 
-Вызывайте скилл как `$cozy-trading-agent`. Для другого совместимого клиента подключите каталог способом, который он поддерживает. Для разбора завершённых сделок доступен отдельный скилл. [Разбор торгов](skills/analyze_trades/SKILL.md)
+Invoke the skill as `$cozy-trading-agent`. For another compatible client, use its method for loading a skill directory. A separate skill reviews completed trades. [Trade review](skills/analyze_trades/SKILL.md)
 
-## С чего начать
+## Getting started
 
-| Хочу | Что нужно сегодня | Инструкция |
+| Goal | Requirements | Guide |
 | --- | --- | --- |
-| Настроить терминал, виджеты, скринеры и стратегию | Токен Cozy и профильный MCP | [Настройка](references/setup.md) |
-| Проверить стратегию и увидеть запись в Cozy | Тот же токен и UUID алгоритма в MCP для наблюдения | [Первый цикл](references/observation.md) |
-| Наблюдать постоянно или сделать чистую пробу | Локальный наблюдатель из checkout, авторизованный Codex и алгоритм в режиме наблюдения | [Наблюдение](references/observation.md) · [Чистый замер](references/token-efficiency.md) |
-| Получать значения Pine при закрытом браузере | Пилотная сборка движка и выбор индикаторов в стратегии | [Локальный Pine](pine-local/README.md) |
-| Получать позиции, открытые заявки и PnL через MCP | Необязательный ключ Bybit только для чтения, если нужен снимок счёта в MCP | [Чтение счёта](references/trading.md#подключить-чтение-счёта) |
-| Подключить торговый рантайм | Тот же токен Cozy, сохранённый Bybit, допуск владельца и опубликованные лимиты риска | [Торговый рантайм](references/trading.md) |
+| Set up the terminal, widgets, screeners, and a strategy | A Cozy account token and profile MCP | [Setup](references/setup.md) |
+| Check a strategy and see a journal entry in Cozy | The same token and the algorithm UUID in observation MCP | [First observation cycle](references/observation.md) |
+| Observe continuously or run a clean comparison | The local observer from this checkout, a signed-in Codex instance, and an algorithm in observation mode | [Observation](references/observation.md) · [Clean comparison](references/token-efficiency.md) |
+| Read Pine values with the browser closed | The pilot engine build and indicators selected in the strategy | [Local Pine](pine-local/README.md) |
+| Read positions, open orders, and PnL through MCP | An optional read-only Bybit key for an MCP account snapshot | [Account access](references/trading.md#connect-read-only-account-access) |
+| Connect the trading runtime | The same Cozy token, a saved Bybit connection, owner approval, and published risk limits | [Trading runtime](references/trading.md) |
 
-Начните с наблюдения, проверьте правильную ревизию и содержимое журнала. Модуль решений можно запускать на живом скринере в [теневом режиме](agent-runtime/decisions/README.md), без ордеров и без изменения Cozy. В торговом режиме `run.mjs` может отправлять реальные заявки после допуска и проверки лимитов. Для проверки одного подключения используйте `--check-connection`. Теневой прогон не включает торговлю.
+Start in observation mode and check the active revision and the journal. To evaluate the decision module against a live screener, use [shadow mode](agent-runtime/decisions/README.md), which leaves Cozy and exchange orders untouched. In trading mode, `run.mjs` can submit real orders after confirming approval and risk limits. Use `--check-connection` to check the connection on its own.
 
-## Переход со старой установки
+## Migrate an existing installation
 
-Канонический путь — `${checkout}/agent-runtime/`. Если конфигурация ещё указывает на отдельный соседний `agent-runtime`, обновите абсолютные пути к скриптам в настройках MCP и командах запуска. Если задан `COZY_RUNTIME_ADAPTER` и он указывает на старую копию, обновите и его.
+The canonical path is `${checkout}/agent-runtime/`. If your configuration points to a separate adjacent `agent-runtime` checkout, update the absolute script paths in your MCP configuration and launch commands. Update `COZY_RUNTIME_ADAPTER` as well if it points to the old copy.
 
-Сохраните прежний приватный `profile.env` и тот же каталог состояния. По умолчанию это `~/.config/cozy/runtimes/<UUID>`. Если задан `COZY_RUNTIME_STATE_DIR`, оставьте прежнее значение. После проверки путей старую копию можно перенести в архив. Изменения конфигурации применяются при следующем запуске. Не запускайте старый и новый рантайм одновременно для одного алгоритма. Профиль, состояние, журналы и ключи остаются вне Git.
+Keep the existing private `profile.env` and state directory. The default state path is `~/.config/cozy/runtimes/<UUID>`. Keep the existing value of `COZY_RUNTIME_STATE_DIR` if it is set. Once you verify the paths, you can archive the old copy. The configuration takes effect at the next launch. Run one runtime per algorithm and keep profiles, state, logs, and keys out of Git.
 
-## Лицензия
+## Documentation languages
 
-Код и документация Cozy Trading Agent распространяются по лицензии [MIT](LICENSE). У сторонних зависимостей свои лицензии.
+English is the default at the existing paths. Russian translations sit beside them as `*.ru.md`. When you change instructions, update both versions in the same pull request.
+
+## License
+
+Cozy Trading Agent code and documentation are available under the [MIT License](LICENSE). Third-party dependencies have their own licenses.

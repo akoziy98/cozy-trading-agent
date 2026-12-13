@@ -16,7 +16,9 @@ const orderLinkIdPattern = /^[A-Za-z0-9_-]{1,36}$/;
 const referencePattern = /^[A-Za-z0-9_.:-]{1,240}$/;
 const decimal = /^\d{1,40}(?:\.\d{1,40})?$/;
 const recordKeys = ['kind', 'ref', 'symbol', 'orderLinkId', 'orderId', 'decisionId', 'operationId', 'body', 'preparedAt', 'priorPosition',
-  'entrySetup', 'entryPriceDeltaPct'];
+  'entrySetup', 'entryPriceDeltaPct', 'revision', 'entryNotionalUsdt'];
+const eventFields = ['decisionId', 'symbol', 'orderId', 'orderLinkId', 'status', 'filledQuantity', 'revision'];
+const eventStatuses = ['accepted', 'partial', 'filled', 'cancelled', 'rejected'];
 const positionKeys = ['symbol', 'positionIdx', 'side', 'size'];
 const positionFields = [...positionKeys, 'seq', 'openedAtMs', 'openedAfterMs', 'openedBeforeMs', 'entrySetup', 'entryPriceDeltaPct'];
 const entrySetups = new Set(['continuation', 'reversal']);
@@ -77,7 +79,7 @@ function normalizeRecord(input) {
   const invalid = () => new LedgerError('invalidRecord', 'Invalid broker ledger record');
   if (!hasKeys(input, recordKeys)) throw invalid();
   const { kind, ref, symbol, orderLinkId, orderId, decisionId, operationId, body, preparedAt, priorPosition,
-    entrySetup, entryPriceDeltaPct } = input;
+    entrySetup, entryPriceDeltaPct, revision, entryNotionalUsdt } = input;
   if (!['create', 'cancel'].includes(kind) || !matches(ref, referencePattern) || !matches(symbol, symbolPattern) ||
       (orderLinkId !== undefined && !matches(orderLinkId, orderLinkIdPattern)) ||
       (orderId !== undefined && !matches(orderId, orderIdPattern)) ||
@@ -129,8 +131,27 @@ function normalizeRecord(input) {
     if (!normalized.preparedAt || normalized.body.reduceOnly !== false || !isEntryPriceDeltaPct(entryPriceDeltaPct)) throw invalid();
     normalized.entryPriceDeltaPct = entryPriceDeltaPct;
   }
+  if (revision !== undefined) {
+    if (!Number.isSafeInteger(revision) || revision < 1) throw invalid();
+    normalized.revision = revision;
+  }
+  if (entryNotionalUsdt !== undefined) {
+    if (kind !== 'create' || normalized.body?.reduceOnly !== false || !matches(entryNotionalUsdt, decimal) ||
+        !/[1-9]/.test(entryNotionalUsdt)) throw invalid();
+    normalized.entryNotionalUsdt = entryNotionalUsdt;
+  }
   return normalized;
 }
+
+function normalizeEvent(event) {
+  if (!hasKeys(event, eventFields) || !matches(event.decisionId, referencePattern) || !matches(event.symbol, symbolPattern) ||
+      !matches(event.orderId, ackOrderIdPattern) || !matches(event.orderLinkId, orderLinkIdPattern) ||
+      !eventStatuses.includes(event.status) || !matches(event.filledQuantity, decimal) ||
+      (event.revision !== undefined && (!Number.isSafeInteger(event.revision) || event.revision < 1))) throw corrupt();
+  return { ...event };
+}
+
+const eventDecision = (record) => record.kind === 'create' ? record.decisionId : record.operationId;
 
 const fingerprint = (record) => hash(JSON.stringify(record));
 const identityMismatch = () => new LedgerError('identityMismatch', 'Broker ledger identity does not match');
@@ -155,7 +176,11 @@ function decode(text, expectedIdentity) {
         hash(JSON.stringify(data)) !== envelope.checksum) throw corrupt();
     if (data.identity !== expectedIdentity) throw identityMismatch();
     const entries = new Map();
-    for (const entry of data.entries) {
+    for (const stored of data.entries) {
+      const { orderEvent, eventDelivered, ...entry } = stored;
+      const event = orderEvent === undefined ? undefined : normalizeEvent(orderEvent);
+      if ((!event && eventDelivered !== undefined) || (event && typeof eventDelivered !== 'boolean') ||
+          (eventDelivered && !entry.record)) throw corrupt();
       const withAck = hasKeys(entry, ['ref', 'fingerprint', 'record', 'ackOrderId'], true);
       const active = withAck || hasKeys(entry, ['ref', 'fingerprint', 'record'], true);
       const disputed = hasKeys(entry, ['ref', 'fingerprint', 'scope', 'position', 'disputed'], true) &&
@@ -168,6 +193,9 @@ function decode(text, expectedIdentity) {
         if (record.ref !== entry.ref || fingerprint(record) !== entry.fingerprint) throw corrupt();
         if (withAck && (record.kind !== 'create' || !matches(entry.ackOrderId, ackOrderIdPattern) ||
             (record.orderId !== undefined && record.orderId !== entry.ackOrderId))) throw corrupt();
+        if (event && (event.decisionId !== eventDecision(record) || event.symbol !== record.symbol ||
+            event.orderLinkId !== record.orderLinkId || event.orderId !== (entry.ackOrderId ?? record.orderId) ||
+            event.revision !== record.revision)) throw corrupt();
         entries.set(entry.ref, {
           ref: entry.ref, fingerprint: entry.fingerprint, record,
           ...(withAck && { ackOrderId: entry.ackOrderId }),
@@ -182,6 +210,7 @@ function decode(text, expectedIdentity) {
       } else {
         entries.set(entry.ref, { ref: entry.ref, fingerprint: entry.fingerprint });
       }
+      if (event) Object.assign(entries.get(entry.ref), { orderEvent: event, eventDelivered });
     }
     return entries;
   } catch (error) {
@@ -257,7 +286,7 @@ async function writeJournal(directory, path, key, identity, entries) {
  * An existing journal is only read and checked at open. Never pass secrets.
  *
  * Record: {kind, ref, symbol, orderLinkId?, orderId?, decisionId?, operationId?,
- * body?, preparedAt?, priorPosition?, entrySetup?, entryPriceDeltaPct?}.
+ * body?, preparedAt?, priorPosition?, entrySetup?, entryPriceDeltaPct?, revision?, entryNotionalUsdt?}.
  * Entry setup and signed screener price deviation belong to prepared openings.
  * Create needs its deterministic orderLinkId before dispatch; cancel needs an
  * order ID or link ID. Optional body is a static flat Bybit linear order body:
@@ -336,8 +365,9 @@ export async function openBrokerLedger({ stateDirectory, identity }) {
   return {
     pending() {
       checkUsable();
-      return [...entries.values()].flatMap(({ record, ackOrderId }) =>
-        record ? [structuredClone(ackOrderId === undefined ? record : { ...record, orderId: ackOrderId })] : []);
+      return [...entries.values()].flatMap(({ record, ackOrderId, orderEvent }) => record ? [structuredClone({
+        ...record, ...(ackOrderId !== undefined && { orderId: ackOrderId }), ...(orderEvent && { orderEvent }),
+      })] : []);
     },
     has(ref) {
       checkUsable();
@@ -386,6 +416,35 @@ export async function openBrokerLedger({ stateDirectory, identity }) {
         return new Map(entries).set(ref, { ...previous, ackOrderId: exchangeOrderId });
       });
     },
+    async noteOrderEvent(ref, { status, filledQuantity }) {
+      checkUsable();
+      return change(() => {
+        const previous = entries.get(ref);
+        const { record, ackOrderId, orderEvent } = previous ?? {};
+        if (!record) throw corrupt();
+        const { symbol, orderLinkId, revision } = record;
+        const event = normalizeEvent({ decisionId: eventDecision(record), symbol, orderId: ackOrderId ?? record.orderId, orderLinkId,
+          status, filledQuantity, ...(revision !== undefined && { revision }) });
+        if (orderEvent?.status === status && orderEvent.filledQuantity === filledQuantity) return undefined;
+        return new Map(entries).set(ref, { ...previous, orderEvent: event, eventDelivered: false });
+      });
+    },
+    orderEvents() {
+      checkUsable();
+      return [...entries.values()].filter((entry) => entry.orderEvent && !entry.eventDelivered)
+        .map(({ ref, orderEvent }) => ({ ref, event: { ...orderEvent } }));
+    },
+    async acknowledgeOrderEvent(ref, event) {
+      checkUsable();
+      return change(() => {
+        const previous = entries.get(ref);
+        if (!previous?.orderEvent || previous.eventDelivered ||
+            previous.orderEvent.status !== event.status || previous.orderEvent.filledQuantity !== event.filledQuantity) return undefined;
+        if (previous.record) return new Map(entries).set(ref, { ...previous, eventDelivered: true });
+        const { orderEvent, eventDelivered, ...completed } = previous;
+        return new Map(entries).set(ref, completed);
+      });
+    },
     async complete(ref, position, disputed = false) {
       checkUsable();
       return change(() => {
@@ -393,7 +452,9 @@ export async function openBrokerLedger({ stateDirectory, identity }) {
         if (!previous) throw new LedgerError('unknownReference', 'Unknown broker ledger reference');
         if (!previous.record) return undefined;
         if (disputed && position !== null) throw corrupt();
-        if (position === undefined) return new Map(entries).set(ref, { ref, fingerprint: previous.fingerprint });
+        const completed = { ref, fingerprint: previous.fingerprint,
+          ...(previous.orderEvent && !previous.eventDelivered && { orderEvent: previous.orderEvent, eventDelivered: false }) };
+        if (position === undefined) return new Map(entries).set(ref, completed);
         const { kind, symbol, preparedAt, body, priorPosition } = previous.record;
         if (kind !== 'create' || !preparedAt || ![0, 1, 2].includes(body?.positionIdx)) throw corrupt();
         const scope = { symbol, positionIdx: body.positionIdx };
@@ -409,7 +470,7 @@ export async function openBrokerLedger({ stateDirectory, identity }) {
             (normalized.openedAtMs !== undefined || normalized.openedAfterMs !== undefined)) {
           normalized.entryPriceDeltaPct = entry.entryPriceDeltaPct;
         }
-        return new Map(entries).set(ref, { ref, fingerprint: previous.fingerprint, scope, position: normalized,
+        return new Map(entries).set(ref, { ...completed, scope, position: normalized,
           ...(disputed && { disputed: true }) });
       });
     },

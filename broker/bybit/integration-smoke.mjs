@@ -129,7 +129,7 @@ const selectOpening = async ({ account, entriesAllowed, freshRows, purpose }) =>
 
 async function fixture(t, { terminal = true, dispatchChange, duration = 15_000, staleMatchingEngine = false, live = false,
   riskExit = live, limits, executionSettings, lotSizeFilter, initialPositions = [], existingManagedPosition,
-  screenerOfflineAfterDecision = false, modelDelayMs = 0, profitCloseBid, countertrend = false } = {}) {
+  screenerOfflineAfterDecision = false, modelDelayMs = 0, profitCloseBid, countertrend = false, restingLimit = false } = {}) {
   const profitClose = profitCloseBid !== undefined;
   const temp = await mkdtemp(join(tmpdir(), 'cozy-bybit-stack-'));
   let store, broker, runtime;
@@ -154,6 +154,7 @@ async function fixture(t, { terminal = true, dispatchChange, duration = 15_000, 
   let position = existingManagedPosition && structuredClone(existingManagedPosition);
   const active = structuredClone(context);
   Object.assign(active.config.limits, { maxLossUsdt: 2, maxHoldSeconds: 30 }, limits);
+  if (restingLimit) active.config.customParameters = [{ name: 'AllowRestingLimits', value: 1 }];
   let strategyPreparation;
   if (countertrend) {
     Object.assign(active.config.limits, { maxLossUsdt: 10, maxHoldSeconds: 432_000 });
@@ -228,6 +229,16 @@ async function fixture(t, { terminal = true, dispatchChange, duration = 15_000, 
 
   function bybit(result) { return Response.json({ retCode: 0, retMsg: 'OK', result, time: epoch + elapsed }); }
   function linear(list) { return bybit({ category: 'linear', nextPageCursor: '', list }); }
+  const restingSnapshots = [];
+  let restingStatus;
+  const restingRow = () => ({
+    ...pendingOrder, orderId, orderStatus: restingStatus,
+    cumExecQty: restingStatus === 'New' ? '0' : '0.4',
+    leavesQty: restingStatus === 'New' ? '1' : restingStatus === 'PartiallyFilled' ? '0.6' : '0',
+    leavesValue: restingStatus === 'New' ? '9.5' : restingStatus === 'PartiallyFilled' ? '5.7' : '0',
+    avgPrice: restingStatus === 'New' ? '' : '9.5',
+    updatedTime: String(epoch + elapsed),
+  });
   const fakeExchangeFetch = checked(async (address, init) => {
     const url = new URL(address);
     assert.equal(url.origin, 'https://api-testnet.bybit.com');
@@ -252,12 +263,21 @@ async function fixture(t, { terminal = true, dispatchChange, duration = 15_000, 
     if (init.method === 'POST') {
       // Count all post attempts, including unexpected routes.
       writes.push({ path: url.pathname, body: JSON.parse(init.body) });
+      if (restingLimit && url.pathname === '/v5/order/cancel') {
+        assert.equal(restingStatus, 'PartiallyFilled');
+        assert.deepEqual(writes.at(-1).body, { category: 'linear', symbol, orderId });
+        restingStatus = 'Cancelled';
+        return bybit({ orderId, orderLinkId: pendingOrder.orderLinkId });
+      }
       assert.equal(url.pathname, '/v5/order/create');
       assert(writes.length <= (live ? 2 : 1));
       pendingOrder = writes.at(-1).body;
       orderNumber++;
       const exchangeId = orderNumber === 1 ? orderId : 'mock-risk-close';
-      if (live) {
+      if (restingLimit) {
+        assert.equal(restingStatus, undefined);
+        restingStatus = 'New';
+      } else if (live) {
         const seq = 500 + orderNumber;
         assert.equal(pendingOrder.reduceOnly, !!existingManagedPosition || orderNumber > 1);
         position = pendingOrder.reduceOnly ? undefined : { symbol, positionIdx: 1, side: 'Buy', size: pendingOrder.qty, markPrice: '10',
@@ -273,6 +293,9 @@ async function fixture(t, { terminal = true, dispatchChange, duration = 15_000, 
           permissions: { ContractTrade: ['Order', 'Position'] } });
       case '/v5/account/info':
         return bybit({ unifiedMarginStatus: 5, marginMode: 'REGULAR_MARGIN', isMasterTrader: false });
+      case '/v5/account/user-setting-config':
+        assert(restingLimit);
+        return bybit({ lpaPerp: true });
       case '/v5/account/fee-rate':
         assert(profitClose);
         assert.deepEqual(Object.fromEntries(query), { category: 'linear', symbol });
@@ -295,11 +318,12 @@ async function fixture(t, { terminal = true, dispatchChange, duration = 15_000, 
           assert.equal(query.get('openOnly'), '0');
           if (query.has('symbol')) assert.equal(query.get('symbol'), symbol);
           else assert.equal(query.get('settleCoin'), 'USDT');
-          return linear([]);
+          return linear(restingLimit && ['New', 'PartiallyFilled'].includes(restingStatus) ? [restingRow()] : []);
         }
         assert.equal(query.get('symbol'), symbol);
         assert.equal(query.get('orderLinkId'), pendingOrder.orderLinkId);
         events.push('bybit:lookup:' + url.pathname);
+        if (restingLimit) return linear([restingRow()]);
         return linear(terminal ? [{ ...pendingOrder, orderId: orderNumber === 1 ? orderId : 'mock-risk-close', orderStatus: 'Filled',
           cumExecQty: pendingOrder.qty, leavesQty: '0', leavesValue: '0', updatedTime: String(epoch + elapsed) }] : []);
       case '/v5/market/instruments-info':
@@ -348,6 +372,14 @@ async function fixture(t, { terminal = true, dispatchChange, duration = 15_000, 
   const adapter = dynamics ? { ...dynamics, enforceRisk: true, broker } : live ? { ...createLiveAdapter({ agentId }, {
     strategyPreparation,
     now: () => epoch + elapsed, createModel: () => ({ close() {}, decide: checked(async (input) => {
+      if (restingLimit && restingStatus === 'PartiallyFilled') {
+        assert.equal(input.entriesAllowed, false);
+        assert.deepEqual(input.screeners, []);
+        assert.deepEqual(input.workingOrders, [{ orderId, symbol, positionIdx: 1, side: 'Buy', reduceOnly: false,
+          timeInForce: 'PostOnly', price: '9.5', quantity: '1', filledQuantity: '0.4', remainingQuantity: '0.6' }]);
+        return { action: 'cancel', symbol, screener: null, direction: null, setup: null, requiredMetrics: [],
+          orderId, limitOrder: null, reason: 'Cancel the verified remainder.' };
+      }
       assert.equal(input.entriesAllowed, true);
       assert(!JSON.stringify(input).includes(apiSecret));
       if (modelDelayMs) {
@@ -356,7 +388,8 @@ async function fixture(t, { terminal = true, dispatchChange, duration = 15_000, 
         await runtime.poll();
       }
       return { action: 'open', symbol, screener: 'Скринер', direction: 'long', setup: countertrend ? null : 'continuation',
-        requiredMetrics: countertrend ? ['current_price'] : ['current_price', 'delta_mp'], reason: 'Fixture entry.' };
+        requiredMetrics: countertrend ? ['current_price'] : ['current_price', 'delta_mp'], reason: 'Fixture entry.',
+        ...(restingLimit && { orderId: null, limitOrder: { price: '9.5', quantity: '1', timeInForce: 'PostOnly' } }) };
     }) }),
   }), enforceRisk: true, broker } : { decide: checked(selectOpening), broker };
   runtime = new AgentRuntime({ apiOrigin, agentId, token, store, adapter,
@@ -367,6 +400,22 @@ async function fixture(t, { terminal = true, dispatchChange, duration = 15_000, 
   assert.deepEqual(ackedTradeApprovals, [false, true]);
   if (live) await runtime.superviseRisk();
   if (!existingManagedPosition || profitClose) await runtime.cycle();
+  if (restingLimit) {
+    assert.equal(restingStatus, 'New', JSON.stringify(journal.map(({ status, explanation }) => ({ status, explanation }))));
+    const snapshot = () => broker.snapshot({ config: active.config });
+    restingSnapshots.push(await snapshot());
+    restingStatus = 'PartiallyFilled';
+    elapsed += 2_500;
+    position = { symbol, positionIdx: 1, side: 'Buy', size: '0.4', markPrice: '9.5', avgPrice: '9.5', leverage: '1',
+      unrealisedPnl: '0', positionStatus: 'Normal', openTime: epoch + elapsed };
+    await runtime.heartbeat();
+    await runtime.poll();
+    await runtime.superviseRisk();
+    restingSnapshots.push(await snapshot());
+    await runtime.cycle();
+    restingSnapshots.push(await snapshot());
+    await runtime.superviseRisk();
+  }
   if (riskExit && !existingManagedPosition) {
     assert.equal(writes.length, 1);
     const [opened] = (await broker.snapshot({ config: active.config })).positions;
@@ -403,7 +452,7 @@ async function fixture(t, { terminal = true, dispatchChange, duration = 15_000, 
   assert.deepEqual(errors, []);
   if (!profitClose) assert.deepEqual(logs, []);
   assert.equal(appliedChange, Boolean(dispatchChange));
-  return { events, writes, journal, ackedTradeApprovals, broker, marketRoutes, postDecisionScreenerReads };
+  return { events, writes, journal, ackedTradeApprovals, broker, marketRoutes, postDecisionScreenerReads, restingSnapshots };
 }
 
 test('bundled model opens one signed hedge order and the independent risk loop signs only a full reduce-only close', async (t) => {
@@ -475,6 +524,40 @@ test('a bundled decision can send one signed order without rereading the screene
   assert.equal(writes[0].body.reduceOnly, false);
   assert.deepEqual(journal.map(({ kind, status }) => [kind, status]),
     [['decision', 'open'], ['trade', 'accepted'], ['trade', 'filled']]);
+});
+
+test('a bundled model posts a signed maker order, sees its partial fill, and cancels that exact order', async (t) => {
+  const { writes, journal, restingSnapshots } = await fixture(t, {
+    live: true, riskExit: false, restingLimit: true, screenerOfflineAfterDecision: true,
+  });
+  assert.deepEqual(writes.map(({ path }) => path), ['/v5/order/create', '/v5/order/cancel']);
+  const [{ body }, { body: cancellation }] = writes;
+  assert.deepEqual(body, { category: 'linear', symbol, side: 'Buy', positionIdx: 1, orderType: 'Limit',
+    timeInForce: 'PostOnly', qty: '1', price: '9.5', orderLinkId: body.orderLinkId, reduceOnly: false });
+  assert.deepEqual(cancellation, { category: 'linear', symbol, orderId });
+  const [working, partiallyFilled, cancelled] = restingSnapshots;
+  assert.equal(working.ready, true);
+  assert.equal(working.positions.length, 0);
+  assert.equal(working.orders[0]?.ownerAgentId, agentId);
+  assert.equal(working.orders[0]?.orderStatus, 'New');
+  assert.equal(working.orders[0]?.remainingNotionalUsdt, '9.5');
+  assert.equal(partiallyFilled.ready, true);
+  assert.equal(partiallyFilled.positions[0]?.size, '0.4');
+  assert.equal(partiallyFilled.orders[0]?.filledQuantity, '0.4');
+  assert.equal(partiallyFilled.orders[0]?.remainingQuantity, '0.6');
+  assert.equal(partiallyFilled.orders[0]?.remainingNotionalUsdt, '5.7');
+  assert.equal(cancelled.ready, true);
+  assert.deepEqual(cancelled.orders, []);
+  assert.equal(cancelled.positions[0]?.size, '0.4');
+  const entryDecision = journal.find(({ kind, status }) => kind === 'decision' && status === 'open');
+  assert(entryDecision);
+  assert.deepEqual(journal.filter(({ kind }) => kind === 'decision').map(({ status }) => status), ['open', 'hold']);
+  const trades = journal.filter(({ kind }) => kind === 'trade');
+  assert(trades.some(({ status, orderId: id, decisionId }) => status === 'accepted' && id === orderId && decisionId === entryDecision.id));
+  assert(trades.some(({ status, orderId: id, decisionId }) => status === 'partial' && id === orderId && decisionId === entryDecision.id));
+  assert(trades.some(({ status, orderId: id }) => status === 'cancelled' && id === orderId));
+  assert(trades.every(({ status }) => !['filled', 'uncertain', 'rejected'].includes(status)));
+  assert(trades.every(({ explanation }) => explanation === undefined));
 });
 
 test('a bundled decision with expired original evidence still cannot reach Bybit order pricing', async (t) => {

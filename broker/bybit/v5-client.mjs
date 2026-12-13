@@ -290,6 +290,11 @@ export function createBybitV5({ environment, apiKey, apiSecret, origin = origins
   return {
     getKeyInfo: () => request('/v5/user/query-api').then(({ result }) => result),
     getAccountInfo: () => request('/v5/account/info').then(({ result }) => result),
+    async getTradeBehaviour() {
+      const { result: { lpaPerp } } = await request('/v5/account/user-setting-config');
+      if (typeof lpaPerp !== 'boolean') throw invalidResponse();
+      return { lpaPerp };
+    },
     getPositions: async ({ symbol } = {}) => collect('/v5/position/list', scopeQuery(symbol), 100, positionIdentity, symbol),
     getOpenOrders: async ({ symbol } = {}) =>
       collect('/v5/order/realtime', { ...scopeQuery(symbol), openOnly: '0' }, 50, orderIdentity, symbol),
