@@ -1,6 +1,7 @@
 import { createRequire } from 'node:module';
 
-import { auxiliaryTimeoutMs, cleanSeriesSnapshot, maxAuxiliaryInFlight, validSeriesQuery } from './engine-series.mjs';
+import { auxiliaryTimeoutMs, candleSnapshotLimit, cleanSeriesSnapshot, maxAuxiliaryInFlight,
+  validSeriesQuery } from './engine-series.mjs';
 
 const require = createRequire(import.meta.url);
 const { PineSessionEngine, executionKeyId, isPineWorkerCommand, isPineResult, sanitizePineError } = require(process.argv[2]);
@@ -60,7 +61,7 @@ function diff(previous, snapshot) {
   const byTime = new Map(old.map((candle) => [candle.openTime, candle]));
   const nextTimes = new Set(next.map((candle) => candle.openTime));
   if (old.some((candle) => !nextTimes.has(candle.openTime) &&
-    (next.length !== 500 || candle.openTime >= next[0].openTime))) return null;
+    (next.length !== candleSnapshotLimit(snapshot.key.timeframe) || candle.openTime >= next[0].openTime))) return null;
   const updates = [];
   for (const candle of next) {
     const past = byTime.get(candle.openTime);

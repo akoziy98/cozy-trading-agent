@@ -97,6 +97,21 @@ test('a stuck engine is terminated, errors are safe, and the next request can st
   });
 });
 
+test('allows an additional forming candle only for the new long intervals', async () => {
+  await fixture(async (folder) => {
+    const bundlePath = join(folder, 'test.cjs');
+    await writeFile(bundlePath, fakeBundle);
+    const client = createPineEngine({ bundlePath });
+    const candles = Array.from({ length: 501 }, (_, i) => candle(i, 100, 0, i < 500));
+    try {
+      assert.equal((await client.evaluate(evaluation(candles, source, '4h'))).status, 'ready');
+      assert.equal((await client.evaluate(evaluation(candles, source, '1d'))).status, 'ready');
+      await assert.rejects(client.evaluate(evaluation(candles)), { code: 'PINE_ENGINE_INPUT' });
+      await assert.rejects(client.evaluate(evaluation([...candles, candle(501, 100)], source, '1d')), { code: 'PINE_ENGINE_INPUT' });
+    } finally { await client.close(); }
+  });
+});
+
 test('cancelling a queued same-series request does not wait for the in-flight calculation', async () => {
   await fixture(async (folder) => {
     const bundlePath = join(folder, 'test.cjs');
@@ -115,6 +130,32 @@ test('cancelling a queued same-series request does not wait for the in-flight ca
     } finally { await client.close(); }
   });
 });
+
+test('the real local worker evaluates Candle Balance on 500 daily closes and the forming day',
+  { skip: process.env.COZY_PINE_TEST_ENGINE !== '1', timeout: 20_000 }, async () => {
+    await fixture(async (folder) => {
+      const bundlePath = join(folder, 'test.cjs');
+      await buildPineEngine({ bundlePath });
+      const { PINE_POC_TEMPLATES } = createRequire(import.meta.url)(bundlePath);
+      const client = createPineEngine({ bundlePath });
+      const day = 86_400_000;
+      const start = Math.floor(open / day) * day;
+      const bars = Array.from({ length: 501 }, (_, index) => {
+        const openTime = start + index * day;
+        const isClosed = index < 500;
+        return { openTime, closeTime: openTime + day, eventTime: openTime + (isClosed ? day : 1_000),
+          isClosed, open: 100, close: isClosed ? 120 : 110, low: 100, high: 120, volume: 1 };
+      });
+      const request = evaluation(bars, PINE_POC_TEMPLATES.Balance, '1d');
+      request.definition.inputs = { in_0: 500 };
+      try {
+        const result = await client.evaluate(request);
+        assert.equal(result.status, 'ready');
+        assert.deepEqual(Object.fromEntries(result.plots.map(({ meta, points }) => [meta.id, points.at(-1).value])),
+          { L: 499 / 500, S: 1 / 500 });
+      } finally { await client.close(); }
+    });
+  });
 
 test('the real local worker is equivalent to the frontend Pine engine for F7, including a forming-bar update',
   { skip: process.env.COZY_PINE_TEST_ENGINE !== '1', timeout: 20_000 }, async () => {
@@ -202,6 +243,36 @@ test('auxiliary IPC supplies only the active job and a second evaluation reads r
       await assert.rejects(blocked, { name: 'AbortError' });
       assert.equal(observedAbort.aborted, true);
       assert.equal(last(await client.evaluate(read, { resolveSeries })), 71);
+    } finally { await client.close(); }
+  });
+});
+
+test('auxiliary IPC carries 500 closed candles and the forming candle only for long intervals', async () => {
+  await fixture(async (folder) => {
+    const bundlePath = join(folder, 'mtf.cjs');
+    await writeFile(bundlePath, fakeBundle.replace(
+      'start(key, definition, snapshot) {',
+      `async start(key, definition, snapshot, resolveSeries) {
+        const [timeframe, limit] = JSON.parse(definition.source);
+        const result = await resolveSeries({ series: { ...key.series, timeframe }, limit });
+        this.result(key, [{ ...snapshot.candles.at(-1), close: result.candles.length }]);
+        return;`,
+    ));
+    const client = createPineEngine({ bundlePath });
+    const read = (timeframe, limit) => client.evaluate(evaluation([candle(0, 10)], JSON.stringify([timeframe, limit])), {
+      resolveSeries: async ({ series: requested }) => ({
+        key: requested,
+        candles: Array.from({ length: 501 }, (_, i) => candle(i, 100, 0, i < 500)),
+        historyComplete: true,
+      }),
+    });
+    try {
+      for (const timeframe of ['4h', '1d']) {
+        const result = await read(timeframe, 501);
+        assert.equal(result.plots[0].points[0].value, 501);
+      }
+      await assert.rejects(read('1h', 501), { code: 'PINE_ENGINE_RUNTIME' });
+      await assert.rejects(read('1d', 502), { code: 'PINE_ENGINE_RUNTIME' });
     } finally { await client.close(); }
   });
 });

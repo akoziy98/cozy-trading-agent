@@ -5,7 +5,7 @@ import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { defaultBundlePath } from './engine-build.mjs';
-import { auxiliaryTimeoutMs, cleanSeriesSnapshot, maxAuxiliaryBytes, maxAuxiliaryInFlight,
+import { auxiliaryTimeoutMs, candleSnapshotLimit, cleanSeriesSnapshot, maxAuxiliaryBytes, maxAuxiliaryInFlight,
   validSeriesQuery } from './engine-series.mjs';
 
 const worker = fileURLToPath(new URL('./engine-worker.mjs', import.meta.url));
@@ -143,7 +143,8 @@ export function createPineEngine({ bundlePath = defaultBundlePath, timeoutMs = 1
     if (active >= maxPending) throw engineError('PINE_ENGINE_BUSY', 'The local Pine process is busy.');
     const { key, definition, snapshot } = input ?? {};
     if (key?.context !== 'screener' || !key.series || !definition || typeof definition.source !== 'string' ||
-        definition.source.length > maxSource || !Array.isArray(snapshot?.candles) || snapshot.candles.length > 500) {
+        definition.source.length > maxSource || !Array.isArray(snapshot?.candles) ||
+        snapshot.candles.length > candleSnapshotLimit(key.series.timeframe)) {
       throw engineError('PINE_ENGINE_INPUT', 'Invalid local Pine screener request.');
     }
     // Same-key updates are ordered. Different symbols continue independently.

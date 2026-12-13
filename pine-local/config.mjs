@@ -2,8 +2,9 @@ import { createHash } from 'node:crypto';
 import { open } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
 import { z } from 'zod';
+import { candleDurations } from './candles.mjs';
 
-export const intervals = Object.freeze({ '1m': 60_000, '5m': 300_000, '15m': 900_000, '30m': 1_800_000, '1h': 3_600_000 });
+export const intervals = candleDurations;
 const id = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,39}$/u);
 const label = z.string().trim().min(1).max(100).regex(/^[^\x00-\x1f\x7f]+$/u);
 const savedPlotId = z.string().min(1).max(200).regex(/^[^\x00-\x1f\x7f]+$/u);

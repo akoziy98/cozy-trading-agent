@@ -1,9 +1,9 @@
-// Fixed IPC transport limits, not product context limits.
-export const maxSeriesRows = 500;
+// IPC transport limits, with one extra row for the forming long-interval candle.
+export const candleSnapshotLimit = (timeframe) => timeframe === '4h' || timeframe === '1d' ? 501 : 500;
 export const maxAuxiliaryInFlight = 8;
 export const maxAuxiliaryBytes = 4 * 1024 * 1024;
 export const auxiliaryTimeoutMs = 2_500;
-const timeframes = new Set(['1m', '5m', '15m', '30m', '1h']);
+const timeframes = new Set(['1m', '5m', '15m', '30m', '1h', '4h', '1d']);
 const isTime = (value) => Number.isSafeInteger(value) && value >= 0;
 
 export function sameSeries(a, b) {
@@ -17,7 +17,7 @@ export function acceptsSeries(base, candidate) {
 
 export function validSeriesQuery(base, query) {
   return acceptsSeries(base, query?.series) &&
-    Number.isSafeInteger(query.limit) && query.limit > 0 && query.limit <= maxSeriesRows &&
+    Number.isSafeInteger(query.limit) && query.limit > 0 && query.limit <= candleSnapshotLimit(query.series.timeframe) &&
     (query.from === undefined || isTime(query.from)) && (query.to === undefined || isTime(query.to)) &&
     (query.from === undefined || query.to === undefined || query.from < query.to);
 }
