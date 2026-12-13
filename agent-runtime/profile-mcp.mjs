@@ -4,6 +4,7 @@ import { readContextBody, screenerName } from './agent-market-context.mjs';
 import { isCozyProfileToken, readCozyOrigin } from './cozy-credentials.mjs';
 import { CozyRateLimitError, rateLimitToolResult, readCozyRateLimit } from './cozy-rate-limit.mjs';
 import { uuid } from './state.mjs';
+import { candleDurations } from '../pine-local/candles.mjs';
 
 export { isCozyProfileToken } from './cozy-credentials.mjs';
 
@@ -20,7 +21,7 @@ const pineCatalogMetadata = z.object({
     inputs: z.record(pineIdentifier, z.union([z.number(), z.boolean(), z.string().max(4096)])),
     showOnChart: z.boolean(),
     showInScreener: z.boolean(),
-    screenerTimeframe: z.enum(['1m', '5m', '15m', '30m', '1h']),
+    screenerTimeframe: z.enum(Object.keys(candleDurations)),
     screenerPlotIds: z.array(pineIdentifier).max(200).nullable(),
   })),
 });

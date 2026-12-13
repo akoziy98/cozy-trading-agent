@@ -109,7 +109,7 @@ test('lists only Pine indicator settings for the requested workspace with the pr
   const indicator = {
     id: 'my-indicator', name: 'F7', revision: 0,
     inputs: { in_0: 0, in_1: false, in_2: 'close' },
-    showOnChart: false, showInScreener: true, screenerTimeframe: '5m', screenerPlotIds: null,
+    showOnChart: false, showInScreener: true, screenerTimeframe: '1d', screenerPlotIds: null,
   };
   const requests = [];
   const client = await connected(t, async (...args) => {

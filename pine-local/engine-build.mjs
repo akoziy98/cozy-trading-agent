@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 const root = fileURLToPath(new URL('../', import.meta.url));
 export const defaultBundlePath = join(root, '.cozy', 'pine-engine.cjs');
 const defaultEngineSource = resolve(root, '..', 'frontend-app', 'pine-runtime');
-const pinetsDigest = 'bc8eb1be52311c268392b88ffa70a241956fa36871bb73ad9adc205b20917cfc';
+const pinetsDigest = '6f1e47f643535bf5d4c989ef9f1cc6cd4bdd2be8cd845bc89388ead306286193';
 
 /** Local development build. Neither this artifact nor frontend sources are published by this command. */
 export async function buildPineEngine({ sourceDir = process.env.COZY_PINE_ENGINE_SOURCE || defaultEngineSource,
@@ -24,7 +24,7 @@ export async function buildPineEngine({ sourceDir = process.env.COZY_PINE_ENGINE
   }
   const bytes = await readFile(pinets);
   if (createHash('sha256').update(bytes).digest('hex') !== pinetsDigest) {
-    throw new Error('The local PineTS v0.14.0 artifact did not pass the runtime’s release integrity check.');
+    throw new Error('The local PineTS v0.14.0 artifact did not pass the runtime’s source-build integrity check.');
   }
 
   const adjacent = (...parts) => JSON.stringify(join(runtime, '..', 'src', 'modules', 'PineScript', ...parts));
@@ -39,7 +39,7 @@ export { PINE_POC_TEMPLATES } from ${adjacent('runtime', 'poc-templates.ts')};`,
     },
     bundle: true, alias: { pinets }, platform: 'node', format: 'cjs', target: 'node24',
     legalComments: 'inline', outfile, write: false, absWorkingDir: runtime, logLevel: 'silent',
-    banner: { js: '/* Locally generated Cozy Pine engine. Includes PineTS v0.14.0 (AGPL-3.0-only). Not a release artifact. */' },
+    banner: { js: '/* Locally generated Cozy Pine engine. Includes PineTS v0.14.0 with the Cozy request-context budget patch (AGPL-3.0-only). Not a release artifact. */' },
   });
   await mkdir(dirname(outfile), { recursive: true, mode: 0o700 });
   const temporary = `${outfile}.${randomUUID()}.tmp`;

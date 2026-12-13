@@ -28,10 +28,11 @@ const decisionSchema = z.strictObject({
     (decision.positionIdx !== 2 || decision.side === 'Sell');
 });
 const rollingPeriod = z.literal([5, 15, 30, 60]);
+const pricePeriod = z.union([z.number().int().min(1).max(60), z.literal([240, 1440])]);
 const strategyText = z.string().max(8_000).regex(/^[^\u0000]*$/);
 const screenerSelection = z.object({
-  timeframe: z.number().int().min(1).max(60),
-  rollingPeriod: z.number().int().min(1).max(60),
+  timeframe: pricePeriod,
+  rollingPeriod: pricePeriod,
   frequencyFeatureBase: z.string().regex(/^\d{1,8}$/),
   frequencyRollingPeriod: rollingPeriod.optional(),
   liquidationRollingPeriod: rollingPeriod.optional(),
@@ -41,8 +42,9 @@ const screenerSelection = z.object({
   sort: z.object({ metric: z.enum(['symbol', ...metrics]), direction: z.enum(['asc', 'desc']) }).optional(),
 }).refine((selection) => {
   const { timeframe, rollingPeriod, balanceTimeframe, balanceRollingPeriod } = selection;
+  const longWindow = rollingPeriod > 60;
   return timeframe <= rollingPeriod &&
-    (balanceTimeframe ?? timeframe) <= (balanceRollingPeriod ?? rollingPeriod);
+    (balanceTimeframe ?? (longWindow ? 1 : timeframe)) <= (balanceRollingPeriod ?? (longWindow ? 60 : rollingPeriod));
 });
 const configSchema = z.object({
   strategy: strategyText,

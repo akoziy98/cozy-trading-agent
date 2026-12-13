@@ -1,12 +1,11 @@
+import { candleDurations } from '../pine-local/candles.mjs';
+
 const maxSymbols = 1_000;
 const maxPineBytes = 32 * 1024;
 const maxStrategyPineBytes = 128 * 1024;
 const pineTimeoutMs = 2_000;
 const symbolPattern = /^[A-Z0-9]{1,32}USDT$/;
 const indicatorId = /^[a-z0-9][a-z0-9_.:-]{0,95}$/i;
-const candleWidths = new Map([
-  ['1m', 60_000], ['5m', 300_000], ['15m', 900_000], ['30m', 1_800_000], ['1h', 3_600_000],
-]);
 const missingStatuses = new Set([
   'waiting-data', 'calculating', 'insufficient-history', 'stale', 'error', 'disabled', 'unavailable',
 ]);
@@ -60,7 +59,7 @@ function columnsFor(source, limit) {
   return source.columns.slice(0, limit).flatMap((column) => {
     const { id, name, timeframe } = column ?? {};
     if (typeof id !== 'string' || !indicatorId.test(id) || seen.has(id) || !label(name, 200) ||
-        !candleWidths.has(timeframe)) return [];
+        typeof timeframe !== 'string' || !Object.hasOwn(candleDurations, timeframe)) return [];
     seen.add(id);
     const legend = Array.isArray(column.legend) ? column.legend.slice(0, 8).flatMap((item) =>
       Number.isFinite(item?.value) && label(item?.label, 32) ? [{ value: item.value, label: item.label }] : []) : [];
@@ -69,8 +68,9 @@ function columnsFor(source, limit) {
 }
 
 export function isCurrentPineCandle(timeframe, candleOpenTimeMs, now) {
-  const width = candleWidths.get(timeframe);
-  return width !== undefined && candleOpenTimeMs === Math.floor(now / width) * width;
+  if (typeof timeframe !== 'string' || !Object.hasOwn(candleDurations, timeframe)) return false;
+  const width = candleDurations[timeframe];
+  return candleOpenTimeMs === Math.floor(now / width) * width;
 }
 
 function cellFor({ id, timeframe }, entry, now, maxValueAgeMs) {
