@@ -73,12 +73,15 @@ test('a lost entry response recovers the same SQLite trade and later manual repl
     screenerConfigs: [{ name: 'B58 ETHUSDT', config: { exchange: 'bybit', market: 'linear', timeframe: 5, symbols: ['ETHUSDT'] } }],
     customParameters: Object.entries({ OrderQtyEth: 0.02, ZoneLifeBars: 120, TakeInsideAtr: 0.5,
       TakeOutsideAtr: 2, StopAtr: 2.5, MaxEntriesPerSide: 2, AllowRestingLimits: 1 }).map(([name, value]) => ({ name, value })) };
+  let mismatchedSignal = false;
   const getPine = ({ screeners }) => {
     const now = Math.floor(time / five) * five;
     const plots = Object.entries({ B58_BAR_CLOSE_MS: now, B58_STATE: 1, B58_SIGNAL: 1, B58_ZONE_BORN_MS: now,
       B58_TOP_5M: 3000, B58_BOTTOM_5M: 2995, B58_ATR_5M: 5, B58_OUTSIDE: 1 });
     return { screeners: screeners.map(({ name }) => ({ name, configured: true, complete: true, selectionComplete: true,
-      columns: plots.map(([name]) => ({ id: name, name, timeframe: '5m' })), rows: [{ symbol: 'ETHUSDT',
+      columns: plots.map(([plotId]) => ({ id: plotId, name: `BullBear · ${plotId}`, timeframe: '5m',
+        reference: { ...config.customIndicators[0], plotId,
+          ...(mismatchedSignal && plotId === 'B58_SIGNAL' && { indicatorId: 'another-indicator' }) } })), rows: [{ symbol: 'ETHUSDT',
         indicators: Object.fromEntries(plots.map(([name, value]) => [name, { value, status: 'ready', asOfMs: time, candleOpenTimeMs: now }])) }] })) };
   };
   getPine.fingerprint = () => 'verified-pine-definition';
@@ -101,8 +104,11 @@ test('a lost entry response recovers the same SQLite trade and later manual repl
   assert.equal(await decide(), null);
   time += five;
   await reconcile(1);
+  mismatchedSignal = true;
+  assert.equal(await decide(), null);
+  mismatchedSignal = false;
   const plan = await decide();
-  assert.equal(plan.proposal.action, 'enter');
+  assert.equal(plan?.proposal.action, 'enter');
   const intent = current.runtime.stage(plan.scope, plan.proposal);
   assert.equal(intent.staged, true);
   current.runtime.close();
