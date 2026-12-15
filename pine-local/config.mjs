@@ -34,7 +34,7 @@ const workspaceDefinitionSchema = z.strictObject({ id, workspaceId: z.uuid(), in
 const configSchema = z.strictObject({
   schemaVersion: z.literal(1), origin: z.string().default('http://localhost:8080'),
   engineBundle: localPath.default('pine-engine.cjs'), endpointFile: localPath.default('pine-endpoint.json'),
-  maxSymbolsPerRead: z.number().int().min(1).max(100).default(40),
+  maxSymbolsPerRead: z.number().int().min(1).max(100).optional(),
   maxAgeMs: z.number().int().min(1_000).max(120_000).default(90_000),
   indicators: z.array(z.union([workspaceDefinitionSchema, definitionSchema])).min(1).max(16),
   agents: z.array(z.strictObject({ id: z.uuid(), screeners: z.array(z.strictObject({

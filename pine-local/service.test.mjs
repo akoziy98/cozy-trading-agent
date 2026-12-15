@@ -350,3 +350,83 @@ test('a selected workspace Pine column reports its exact saved reference and out
   const { columns } = (await service.read(request())).screeners[0];
   assert.deepEqual(columns[0].reference, { ...workspace, plotId: 'regime' });
 });
+
+test('implicit coverage includes every requested row and completion waits past the partial reply deadline', async (t) => {
+  const { config } = await fixture(t);
+  const provider = transport();
+  const warmup = Promise.withResolvers();
+  const started = Promise.withResolvers();
+  const snapshot = provider.candleSource.snapshot;
+  provider.candleSource.snapshot = async (input) => {
+    started.resolve();
+    await warmup.promise;
+    return snapshot(input);
+  };
+  t.after(warmup.resolve);
+  const service = createPineService({ config, ...provider, now: () => now, replyBudgetMs: 1 });
+  const symbols = Array.from({ length: 41 }, (_, number) => `TEST${number}USDT`);
+  const pending = service.read({ agentId: AGENT, screeners: [{ name: 'Market', symbols }] }, { waitForCompletion: true });
+  await started.promise;
+  let finished = false;
+  void pending.then(() => { finished = true; });
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(finished, false);
+  warmup.resolve();
+  const [scope] = (await pending).screeners;
+  assert.equal(scope.complete, true);
+  assert.deepEqual(scope.rows.map(({ symbol }) => symbol), symbols);
+  assert.equal(scope.rows.at(-1).indicators.f7.status, 'ready');
+});
+
+test('canceling a sole completion waiter does not start the remaining planned rows', async (t) => {
+  const { config } = await fixture(t);
+  const provider = transport();
+  const warmup = Promise.withResolvers();
+  const started = Promise.withResolvers();
+  const snapshot = provider.candleSource.snapshot;
+  const calls = [];
+  provider.candleSource.snapshot = async (input) => {
+    calls.push(input.symbol);
+    if (calls.length === 4) started.resolve();
+    await warmup.promise;
+    return snapshot(input);
+  };
+  t.after(warmup.resolve);
+  const service = createPineService({ config, ...provider, now: () => now, replyBudgetMs: 20 });
+  const signal = new AbortController();
+  const symbols = Array.from({ length: 8 }, (_, number) => `TEST${number}USDT`);
+  const pending = service.read({ agentId: AGENT, screeners: [{ name: 'Market', symbols }] },
+    { waitForCompletion: true, signal: signal.signal });
+  await started.promise;
+  signal.abort();
+  await assert.rejects(pending, { name: 'AbortError' });
+  warmup.resolve();
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.deepEqual(calls, symbols.slice(0, 4));
+  assert.equal(provider.count(), 0);
+});
+
+test('completion reads wait for a free background slot and never replace a warming request', async (t) => {
+  const { config } = await fixture(t);
+  const provider = transport();
+  const warmup = Promise.withResolvers();
+  const started = Promise.withResolvers();
+  const snapshot = provider.candleSource.snapshot;
+  const calls = [];
+  provider.candleSource.snapshot = async (input) => {
+    calls.push(input.symbol);
+    if (calls.length === 4) started.resolve();
+    await warmup.promise;
+    return snapshot(input);
+  };
+  t.after(warmup.resolve);
+  const service = createPineService({ config, ...provider, now: () => now, replyBudgetMs: 1 });
+  const read = (symbol) => service.read(request(AGENT, symbol), { waitForCompletion: true });
+  const pending = ['AUSDT', 'BUSDT', 'CUSDT', 'DUSDT'].map(read);
+  await started.promise;
+  const queued = read('EUSDT');
+  assert.equal(calls.length, 4);
+  warmup.resolve();
+  assert.deepEqual((await queued).screeners[0].rows.map(({ symbol }) => symbol), ['EUSDT']);
+  assert.ok((await Promise.all(pending)).every(({ screeners }) => screeners[0].complete));
+});

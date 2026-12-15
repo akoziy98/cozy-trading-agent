@@ -10,7 +10,18 @@ const MAX_PLOTS = 8;
 const engineStatuses = new Set(['waiting-data', 'calculating', 'insufficient-history', 'stale', 'error', 'disabled']);
 const digest = (value) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 
-export function createPineService({ config, candleSource, engine, workspaceCatalog, strategyBindings, now = Date.now, replyBudgetMs = 1_300 }) {
+function waitFor(promise, signal) {
+  if (!signal) return promise;
+  signal.throwIfAborted();
+  return new Promise((resolve, reject) => {
+    const abort = () => reject(signal.reason);
+    signal.addEventListener('abort', abort, { once: true });
+    promise.then(resolve, reject).finally(() => signal.removeEventListener('abort', abort));
+  });
+}
+
+export function createPineService({ config, candleSource, engine, workspaceCatalog, strategyBindings, signal: lifetimeSignal,
+  now = Date.now, replyBudgetMs = 1_300 }) {
   const cache = new Map();
   const activeReads = new Map();
   const resolved = new WeakMap();
@@ -151,8 +162,9 @@ export function createPineService({ config, candleSource, engine, workspaceCatal
       return { name, symbols: [...new Set(symbols)], indicators, configured: wanted.length > 0,
         hasAllSettings: wanted.length === indicators.length, rows: [] };
     });
+    const limit = config.maxSymbolsPerRead ?? sources.reduce((total, { symbols }) => total + symbols.length, 0);
     const jobs = [];
-    for (let offset = 0; jobs.length < config.maxSymbolsPerRead; offset++) {
+    for (let offset = 0; jobs.length < limit; offset++) {
       const previous = jobs.length;
       for (const source of sources) {
         const symbol = source.symbols[offset];
@@ -160,7 +172,7 @@ export function createPineService({ config, candleSource, engine, workspaceCatal
           const row = { symbol, indicators: new Map(), done: false };
           source.rows.push(row);
           jobs.push({ source, row });
-          if (jobs.length >= config.maxSymbolsPerRead) break;
+          if (jobs.length >= limit) break;
         }
       }
       if (jobs.length === previous) break;
@@ -171,14 +183,15 @@ export function createPineService({ config, candleSource, engine, workspaceCatal
     return { identity, sources, jobs };
   }
 
-  async function warm({ jobs }) {
+  async function warm({ jobs }, canContinue) {
     const reads = new Map();
     let cursor = 0;
     async function worker() {
-      for (;;) {
+      while (canContinue()) {
         const job = jobs[cursor++];
         if (!job) return;
         for (const { binding, indicator } of job.source.indicators) {
+          if (!canContinue()) return;
           const { id, timeframe } = indicator.column;
           const { symbol } = job.row;
           const seriesKey = `${symbol}/${timeframe}`;
@@ -187,6 +200,7 @@ export function createPineService({ config, candleSource, engine, workspaceCatal
             if (status) { job.row.indicators.set(id, { value: { status } }); continue; }
             if (!reads.has(seriesKey)) reads.set(seriesKey, Promise.resolve().then(() => candleSource.snapshot({ symbol, timeframe })));
             const snapshot = await reads.get(seriesKey);
+            if (!canContinue()) return;
             const updatedStatus = configurationStatus(resolve(binding), indicator);
             job.row.indicators.set(id, { value: updatedStatus ? { status: updatedStatus } : await cell(indicator, snapshot, symbol), snapshot });
           } catch { job.row.indicators.set(id, { value: { status: 'unavailable' } }); }
@@ -248,19 +262,43 @@ export function createPineService({ config, candleSource, engine, workspaceCatal
     }) };
   }
 
-  async function read(input) {
+  async function read(input, { waitForCompletion = false, signal } = {}) {
+    const requestSignal = lifetimeSignal && signal ? AbortSignal.any([lifetimeSignal, signal]) : lifetimeSignal ?? signal;
+    requestSignal?.throwIfAborted();
     const newPlan = plan(input);
     if (!newPlan.jobs.length) return response(newPlan);
     const { identity } = newPlan;
     let active = activeReads.get(identity);
+    while (waitForCompletion && (active?.cancelled || (!active && activeReads.size >= MAX_BACKGROUND_READS))) {
+      const available = active?.done ?? Promise.race([...activeReads.values()].map(({ done }) => done));
+      await waitFor(available, requestSignal);
+      requestSignal?.throwIfAborted();
+      active = activeReads.get(identity);
+    }
     if (!active && activeReads.size < MAX_BACKGROUND_READS) {
-      active = { plan: newPlan, done: warm(newPlan).finally(() => activeReads.delete(identity)) };
+      active = { plan: newPlan, background: false, waiters: 0, cancelled: false };
+      active.done = Promise.resolve().then(() => warm(newPlan,
+        () => !active.cancelled && !lifetimeSignal?.aborted)).finally(() => activeReads.delete(identity));
       activeReads.set(identity, active);
     }
-    if (!active) return response(newPlan);
-    let timer;
-    try { await Promise.race([active.done, new Promise((resolve) => { timer = setTimeout(resolve, replyBudgetMs); })]); }
-    finally { clearTimeout(timer); }
+    if (!active || active.cancelled) return response(newPlan);
+    if (waitForCompletion) {
+      active.waiters++;
+      try { await waitFor(active.done, requestSignal); }
+      finally {
+        active.waiters--;
+        if (requestSignal?.aborted && active.waiters === 0 && !active.background) active.cancelled = true;
+      }
+    } else {
+      // Partial replies keep warming in the background. Completion waiters
+      // only abandon plans that no other caller is using.
+      active.background = true;
+      let timer;
+      const budget = new Promise((resolve) => { timer = setTimeout(resolve, replyBudgetMs); });
+      try { await waitFor(Promise.race([active.done, budget]), requestSignal); }
+      finally { clearTimeout(timer); }
+    }
+    requestSignal?.throwIfAborted();
     return response(active.plan);
   }
   return { read };

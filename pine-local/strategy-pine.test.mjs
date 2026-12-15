@@ -99,3 +99,24 @@ test('current observation columns survive an unrelated missing definition while 
   await read.clear();
   assert.equal(read.isColumnCurrent(result, column), false);
 });
+
+test('selected Pine awaits every row in an explicit batch larger than the former default', async (t) => {
+  const candle = { openTime, eventTime: clock };
+  const symbols = Array.from({ length: 41 }, (_, number) => `TEST${number}USDT`);
+  const read = createStrategyPineReader({ origin: 'https://cozy.invalid', token, agentId, now: () => clock,
+    fetchImpl: async () => Response.json(makeSaved({}, ['fast'])),
+    openCandles: () => ({ snapshot: ({ symbol }) => ({
+      key: { source: 'nlpinfo-screener', exchange: 'bybit', market: 'linear', timeframe: '5m', symbol },
+      candles: [candle], liveConnected: true, historyComplete: true, liveCurrent: true,
+    }), close() {} }),
+    openEngine: () => ({ async evaluate() {
+      return { status: 'ready', asOf: clock, plots: [{ meta: { id: 'fast', title: 'Fast' }, points: [{ time: openTime, value: 1 }] }] };
+    }, close() {} }),
+  });
+  t.after(() => read.close());
+  const result = await read({ agentId, revision: 1, references: [{ workspaceId, indicatorId }],
+    screeners: [{ name: 'Signals', symbols }] }, { waitForCompletion: true, signal: AbortSignal.timeout(2_000) });
+  assert.equal(read.isCurrent(result), true);
+  assert.equal(result.screeners[0].complete, true);
+  assert.deepEqual(result.screeners[0].rows.map(({ symbol }) => symbol), symbols);
+});

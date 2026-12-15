@@ -3,7 +3,6 @@
   "origin": "https://cozy.marketmaking.tech",
   "engineBundle": "pine-engine.cjs",
   "endpointFile": "pine-endpoint.json",
-  "maxSymbolsPerRead": 40,
   "indicators": [
     {
       "id": "f7_5m",
