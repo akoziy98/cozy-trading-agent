@@ -74,9 +74,11 @@ test('a lost entry response recovers the same SQLite trade and later manual repl
     customParameters: Object.entries({ OrderQtyEth: 0.02, ZoneLifeBars: 120, TakeInsideAtr: 0.5,
       TakeOutsideAtr: 2, StopAtr: 2.5, MaxEntriesPerSide: 2, AllowRestingLimits: 1 }).map(([name, value]) => ({ name, value })) };
   let mismatchedSignal = false;
+  let zoneState = 1;
+  let direction = 1;
   const getPine = ({ screeners }) => {
     const now = Math.floor(time / five) * five;
-    const plots = Object.entries({ B58_BAR_CLOSE_MS: now, B58_STATE: 1, B58_SIGNAL: 1, B58_ZONE_BORN_MS: now,
+    const plots = Object.entries({ B58_BAR_CLOSE_MS: now, B58_STATE: zoneState, B58_SIGNAL: direction, B58_ZONE_BORN_MS: now,
       B58_TOP_5M: 3000, B58_BOTTOM_5M: 2995, B58_ATR_5M: 5, B58_OUTSIDE: 1 });
     return { screeners: screeners.map(({ name }) => ({ name, configured: true, complete: true, selectionComplete: true,
       columns: plots.map(([plotId]) => ({ id: plotId, name: `BullBear · ${plotId}`, timeframe: '5m',
@@ -98,7 +100,7 @@ test('a lost entry response recovers the same SQLite trade and later manual repl
   const publications = [];
   const reconcile = (commandVersion) => current.runtime.reconcile({ control: { runId, revision: 1, commandVersion }, config,
     manualScopes: [], valid: () => true, publish: async (status) => publications.push(status) });
-  const decide = () => current.runtime.decide({ config, revision: 1, context: { revision: 1, config }, entriesAllowed: true,
+  const decide = (entriesAllowed = true) => current.runtime.decide({ config, revision: 1, context: { revision: 1, config }, entriesAllowed,
     sourceAllowed: true, now: () => time, valid: () => true, signal: new AbortController().signal });
   await reconcile(1);
   assert.equal(await decide(), null);
@@ -107,10 +109,20 @@ test('a lost entry response recovers the same SQLite trade and later manual repl
   mismatchedSignal = true;
   assert.equal(await decide(), null);
   mismatchedSignal = false;
+  assert.equal(await decide(false), null);
+  zoneState = -1;
+  direction = 0;
+  assert.equal(await decide(), null);
+  zoneState = 1;
+  direction = -1;
+  assert.equal(await decide(), null);
+  direction = 1;
   const plan = await decide();
   assert.equal(plan?.proposal.action, 'enter');
+  assert.equal(plan.verifyPine(), true);
   const intent = current.runtime.stage(plan.scope, plan.proposal);
   assert.equal(intent.staged, true);
+  assert.equal(plan.verifyPine(), true);
   current.runtime.close();
   current = make();
   observed.outcomes = [{ decisionId: intent.decisionId, status: 'unknown', filledQuantity: '0' }];

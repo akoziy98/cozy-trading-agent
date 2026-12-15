@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import { collectLocalPine, attachLocalPine } from './local-pine-observation.mjs';
 import { readCozyClosedCandles } from './decisions/cozy-market-tools.mjs';
 import { matchesStrategyPreparation } from './decisions/strategy-preparation.mjs';
@@ -255,11 +256,15 @@ export function createBlock58Runtime({ agentId, broker, store, plan, getPine, or
         decideBlock58(store.getScope(scope).state, { now: now(), revision, ...observation, position, intents,
         policy: policy ?? {} });
       if (!proposal) continue;
-      if (proposal.action === 'enter' && (!entriesAllowed || !sourceAllowed || managedPosition || symbolOccupied || !policy || !observation.verify?.() ||
+      if (proposal.action !== 'enter') return { scope, proposal };
+      const currentSignal = observation.observation;
+      const verifyPine = () => currentSignal?.zoneState === 1 && currentSignal.signal !== 0 && observation.verify?.() === true &&
+        isDeepStrictEqual(currentSignal, store.getScope(scope)?.state.observation);
+      if (!entriesAllowed || !sourceAllowed || managedPosition || symbolOccupied || !policy || !verifyPine() ||
         !matchesStrategyPreparation(plan, { agentId, revision, config }) ||
         (scope.positionIdx !== 0 && scope.positionIdx !== (proposal.request.side === 'Buy' ? 1 : 2)) ||
-        slots.some((item) => store.getIntents(item, { pendingOnly: true }).length))) continue;
-      return { scope, proposal, verifyPine: proposal.action === 'enter' ? observation.verify : undefined };
+        slots.some((item) => store.getIntents(item, { pendingOnly: true }).length)) continue;
+      return { scope, proposal, verifyPine };
     }
     return null;
   }
