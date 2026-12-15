@@ -5,6 +5,7 @@ export const candleDurations = Object.freeze({
 });
 const MAX_HISTORY_BYTES = 640 * 1024;
 const MAX_FRAME_BYTES = 5 * 1024 * 1024;
+const MAX_FORMING_SYMBOLS = 2_048;
 const MAX_RECONNECT_MS = 30_000;
 const HISTORY_RETRY_MS = 2_500;
 
@@ -147,6 +148,7 @@ export function createCandleSource({ origin, fetch: fetchCandle = globalThis.fet
       frame.socket = undefined;
       frame.connected = false;
       clearTimeout(frame.handshakeTimer);
+      frame.forming.clear();
       for (const series of frame.entries.values()) discardForming(series);
       if (socket && socket.readyState < 2) socket.close();
       if (lifecycle.signal.aborted || !frame.entries.size || frame.reconnectTimer) return;
@@ -174,15 +176,29 @@ export function createCandleSource({ origin, fetch: fetchCandle = globalThis.fet
       frame.delay = reconnectMs;
       const current = currentSlot(frame.step);
       const first = Math.max(0, current - historyDepth * frame.step);
-      for (const [symbol, series] of frame.entries) {
-        const bars = payload.candles[symbol];
-        if (!Array.isArray(bars) || bars.length > 501) continue;
-        for (const raw of bars) {
-          const entry = readBar(raw, frame.step);
-          if (entry && entry.candle.openTime >= first && entry.candle.openTime <= current) mergeBar(series, entry);
-        }
-        trim(series, frame.step, current);
+      if (frame.formingSlot !== current) {
+        frame.formingSlot = current;
+        frame.forming.clear();
       }
+      for (const [symbol, bars] of Object.entries(payload.candles)) {
+        if (!isSymbol(symbol) || !Array.isArray(bars) || bars.length > 501) continue;
+        const series = frame.entries.get(symbol);
+        for (const raw of bars) {
+          if (!series && raw?.timestamp_open !== current) continue;
+          const entry = readBar(raw, frame.step);
+          if (!entry || entry.candle.openTime < first || entry.candle.openTime > current) continue;
+          if (series) mergeBar(series, entry);
+          if (entry.candle.openTime !== current) continue;
+          const previous = frame.forming.get(symbol);
+          if (!replaceBar(previous, entry)) continue;
+          // A later batch can use the current bar already seen on this socket.
+          // Retain a same-slot close too so an out-of-order forming bar cannot replace it.
+          frame.forming.delete(symbol);
+          frame.forming.set(symbol, entry);
+          if (frame.forming.size > MAX_FORMING_SYMBOLS) frame.forming.delete(frame.forming.keys().next().value);
+        }
+      }
+      for (const series of frame.entries.values()) trim(series, frame.step, current);
     });
     socket.addEventListener('error', reconnect);
     socket.addEventListener('close', reconnect);
@@ -194,6 +210,7 @@ export function createCandleSource({ origin, fetch: fetchCandle = globalThis.fet
     const socket = frame.socket;
     frame.socket = undefined;
     frame.connected = false;
+    frame.forming.clear();
     if (socket && socket.readyState < 2) socket.close();
   }
 
@@ -222,11 +239,15 @@ export function createCandleSource({ origin, fetch: fetchCandle = globalThis.fet
     }
     let frame = frames.get(key.timeframe);
     if (!frame) {
-      frame = { timeframe: key.timeframe, step: candleDurations[key.timeframe], entries: new Map(),
+      frame = { timeframe: key.timeframe, step: candleDurations[key.timeframe], entries: new Map(), forming: new Map(),
         delay: reconnectMs, connected: false };
       frames.set(key.timeframe, frame);
     }
     const series = { key, frame, bars: new Map(), absent: new Set(), latestClosed: -1, version: 0 };
+    if (frame.connected && frame.formingSlot === currentSlot(frame.step)) {
+      const observed = frame.forming.get(key.symbol);
+      if (observed && !observed.candle.isClosed) mergeBar(series, observed);
+    }
     frame.entries.set(key.symbol, series);
     seriesById.set(id, series);
     connect(frame);
