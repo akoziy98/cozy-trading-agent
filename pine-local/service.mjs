@@ -197,9 +197,11 @@ export function createPineService({ config, candleSource, engine, workspaceCatal
     await Promise.all(Array.from({ length: Math.min(MAX_CONCURRENT_ROWS, jobs.length) }, worker));
   }
 
-  function columnsFor(latest, status, rows) {
+  function columnsFor(latest, status, rows, workspace) {
     const { column, plotId, plotIds } = latest;
-    if (plotId !== null) return [{ column, status, baseId: column.id, plotId }];
+    const withReference = (output, outputId) => workspace
+      ? { ...output, reference: { ...workspace, plotId: outputId } } : output;
+    if (plotId !== null) return [{ column: withReference(column, plotId), status, baseId: column.id, plotId }];
     if (status || (plotIds && plotIds.length > MAX_PLOTS)) return [];
     const discovered = new Map();
     for (const row of rows) {
@@ -210,8 +212,8 @@ export function createPineService({ config, candleSource, engine, workspaceCatal
     const selected = plotIds ?? [...discovered.keys()];
     if (selected.length > MAX_PLOTS) return [];
     return [...new Set(selected)].map((id) => ({
-      column: { ...column, id: `pine_${digest([column.id, id]).slice(0, 40)}`,
-        name: selected.length === 1 ? column.name : `${column.name.slice(0, 120)} · ${(discovered.get(id) || id).replace(/[\x00-\x1f\x7f]/gu, ' ').slice(0, 77)}` },
+      column: withReference({ ...column, id: `pine_${digest([column.id, id]).slice(0, 40)}`,
+        name: selected.length === 1 ? column.name : `${column.name.slice(0, 120)} · ${(discovered.get(id) || id).replace(/[\x00-\x1f\x7f]/gu, ' ').slice(0, 77)}` }, id),
       status, baseId: column.id, plotId: id,
     }));
   }
@@ -221,7 +223,8 @@ export function createPineService({ config, candleSource, engine, workspaceCatal
     return { screeners: sources.map(({ name, indicators, symbols, configured, hasAllSettings, rows }) => {
       const groups = indicators.map(({ binding, indicator }) => {
         const latest = resolve(binding);
-        return latest ? columnsFor(latest, configurationStatus(latest, indicator), rows) : [];
+        return latest ? columnsFor(latest, configurationStatus(latest, indicator), rows,
+          strategyBindings ? binding.workspace : undefined) : [];
       });
       const columns = groups.flat();
       const selectionComplete = hasAllSettings && groups.length > 0 && groups.every((group) => group.length > 0);

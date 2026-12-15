@@ -41,7 +41,9 @@ const policy = [
 const localPinePolicy = 'Local Pine is optional and only covers the supplied screener and symbol. ' +
   'Use a Pine value only if its individual status is ready. Use the supplied legend to interpret a plot when present. ' +
   'Use the shared pine.columns catalog when a screener omits its columns. ' +
-  'Pine coverage describes the payload, not a filter or ranking. Missing Pine data is not a zero or a signal.';
+  'When a screener includes pineSelection, its rows reflect the configured Pine rules. ' +
+  'An incomplete selection or ranking gives no conclusion about missing rows. Track watched symbols independently. ' +
+  'Pine payload coverage is separate from selection coverage. Missing Pine data is not a zero or a signal.';
 
 const explanationSchema = z.string().trim().min(1).max(maxExplanation).regex(/^[^\x00-\x1f\x7f]+$/u);
 const symbolSchema = z.string().regex(symbolPattern);

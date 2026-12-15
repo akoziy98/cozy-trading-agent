@@ -337,3 +337,16 @@ test('auxiliary history and freshness are rechecked with an unchanged primary ca
   expireDuringCalculation = true;
   assert.deepEqual(cell(await service.read(request())), { status: 'stale' });
 });
+
+test('a selected workspace Pine column reports its exact saved reference and output ID', async () => {
+  const indicator = savedIndicator({ name: 'Same display title' });
+  const workspace = { workspaceId: WORKSPACE, indicatorId: INDICATOR };
+  const service = createPineService({
+    config: { maxSymbolsPerRead: 40, maxAgeMs: 90_000 },
+    strategyBindings: [{ id: 'selection', plotId: null, workspace }],
+    workspaceCatalog: { get: () => ({ workspaceId: WORKSPACE, indicator }) },
+    ...transport(), now: () => now,
+  });
+  const { columns } = (await service.read(request())).screeners[0];
+  assert.deepEqual(columns[0].reference, { ...workspace, plotId: 'regime' });
+});

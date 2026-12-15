@@ -3,7 +3,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { marketScopes, readContextBody } from './agent-market-context.mjs';
 import { isCozyObservationToken, readCozyOrigin } from './cozy-credentials.mjs';
 import { CozyRateLimitError, readCozyRateLimit, retryDelay } from './cozy-rate-limit.mjs';
-import { attachLocalPine, collectLocalPine } from './local-pine-observation.mjs';
+import { attachLocalPine, collectLocalPine, hasObservationPineSelection } from './local-pine-observation.mjs';
 import { freshRows } from './runtime.mjs';
 import { uuid } from './state.mjs';
 
@@ -16,6 +16,7 @@ const maxWatched = 20;
 const symbolPattern = /^[A-Z0-9]{1,32}USDT$/;
 const actions = ['wait', 'hold', 'open', 'reduce', 'close'];
 const pineJournalExplanation = 'Локальный источник Pine подключён. Подробности расчёта не переданы в Cozy.';
+const partialPineSelection = 'Правила Pine проверены не по всем строкам. Покрытие выборки неполное.';
 const terminalModelErrors = new Set([
   'CODEX_AUTH_REQUIRED', 'CODEX_SESSION_CLOSED', 'CODEX_THREAD_UNAVAILABLE', 'CODEX_UNSAFE_CONFIG', 'CODEX_UNSAFE_INPUT',
 ]);
@@ -163,7 +164,10 @@ function buildModelInput(sample, recent) {
     sampledAt: new Date(sample.sampledAt).toISOString(),
     config: { name, strategy, entryCriteria, exitCriteria, customParameters, checkIntervalSeconds, targetHoldSeconds, limits },
     screeners: sample.screeners.map(({ name, selection, batches, total, complete }) => ({
-      name, selection, total, complete, ...dates(batches[0]), rows: batches.flatMap(project),
+      name, selection, total,
+      complete: complete && (!hasObservationPineSelection(selection) ||
+        batches.every(({ snapshotStatus }) => snapshotStatus === 'fresh')),
+      ...dates(batches[0]), rows: batches.flatMap(project),
     })),
     watchlist: sample.watchlist,
     watched: sample.watched.map(({ symbol, windows }) => ({
@@ -172,7 +176,9 @@ function buildModelInput(sample, recent) {
       screeners: windows.map(({ name, market }) => ({ name, ...dates(market, market.rows[0]), rows: project(market) })),
     })),
   };
-  while (Buffer.byteLength(JSON.stringify(input)) > maxModelInputBytes && input.screeners.some(({ rows }) => rows.length)) {
+  const pineSelectionBudget = 160 * input.screeners.filter(({ selection }) => hasObservationPineSelection(selection)).length;
+  while (Buffer.byteLength(JSON.stringify(input)) > maxModelInputBytes - pineSelectionBudget &&
+    input.screeners.some(({ rows }) => rows.length)) {
     for (const screener of input.screeners) {
       if (!screener.rows.length) continue;
       screener.rows = screener.rows.slice(0, Math.floor(screener.rows.length / 2));
@@ -182,7 +188,7 @@ function buildModelInput(sample, recent) {
   return input;
 }
 
-function observation(decision, input, freshlySeen, redactPineNarrative) {
+function observation(decision, input, freshlySeen, safePineExplanation) {
   if (!actions.includes(decision.action) || typeof decision.explanation !== 'string') {
     throw new Error('Invalid observation from Codex');
   }
@@ -191,7 +197,7 @@ function observation(decision, input, freshlySeen, redactPineNarrative) {
   const additions = new Map();
   for (const { symbol, reason } of (decision.watch?.add ?? [])) {
     if (freshlySeen.has(symbol) && !remove.includes(symbol)) {
-      additions.set(symbol, { symbol, ...(!redactPineNarrative && { reason: reason ?? undefined }) });
+      additions.set(symbol, { symbol, ...(!safePineExplanation && { reason: reason ?? undefined }) });
     }
   }
   const remaining = maxWatched - current.size + remove.length;
@@ -199,7 +205,7 @@ function observation(decision, input, freshlySeen, redactPineNarrative) {
   add.push(...[...additions.values()].filter(({ symbol }) => !current.has(symbol)).slice(0, Math.max(0, remaining)));
   const symbol = freshlySeen.has(decision.symbol) ? decision.symbol : undefined;
   const action = !symbol && decision.action !== 'wait' ? 'wait' : decision.action;
-  return { action, symbol, explanation: redactPineNarrative ? pineJournalExplanation : decision.explanation,
+  return { action, symbol, explanation: safePineExplanation ?? decision.explanation,
     watch: { add, remove } };
 }
 
@@ -272,13 +278,18 @@ export async function runSessionObserver({
     const pineReader = references?.length
       ? (request, options) => readStrategyPine?.({ ...request, revision, references }, options)
       : references === undefined ? readPine : undefined;
-    if (pineReader) {
+    const usesSelectionRules = input.screeners.some(({ selection }) => hasObservationPineSelection(selection));
+    if (pineReader || usesSelectionRules) {
       hasUsedPine = true;
-      const pine = await collectLocalPine(input, { agentId, readPine: pineReader, signal: jobSignal });
+      const pine = pineReader
+        ? await collectLocalPine(input, { agentId, readPine: pineReader, signal: jobSignal }) : { screeners: [] };
       if (jobSignal.aborted) return;
+      const isColumnCurrent = usesSelectionRules && references?.length && readStrategyPine?.isColumnCurrent
+        ? (column) => readStrategyPine.isColumnCurrent(pine.response, column) : undefined;
       // The market can become stale while the optional local process responds.
       input = buildModelInput(sample, recent);
-      attachLocalPine(input, pine, maxModelInputBytes, { strategySelection: Boolean(references?.length) });
+      attachLocalPine(input, pine, maxModelInputBytes,
+        { strategySelection: Boolean(references?.length), applySelection: true, isColumnCurrent });
     }
     if (JSON.stringify(input).includes(token)) throw new Error('Observation context contains a credential');
     const rows = [...input.screeners.flatMap(({ rows }) => rows),
@@ -294,7 +305,12 @@ export async function runSessionObserver({
     if (jobSignal.aborted) return;
     // Codex can reprise ready Pine from a previous turn even when the current
     // source is unavailable. Opt-in sessions always keep free text out of Cozy.
-    const value = observation(decision, input, freshlySeen, hasUsedPine);
+    const incompleteSelection = input.screeners.some(({ pineSelection }) => pineSelection && !pineSelection.complete);
+    let safePineExplanation = hasUsedPine ? pineJournalExplanation : undefined;
+    if (usesSelectionRules && !freshlySeen.size) safePineExplanation = emptySelection
+      ? 'По фильтрам скринера сейчас нет кандидатов.' : 'По фильтрам Pine сейчас нет кандидатов.';
+    if (incompleteSelection) safePineExplanation = partialPineSelection;
+    const value = observation(decision, input, freshlySeen, safePineExplanation);
     if (JSON.stringify(value).includes(token)) throw new Error('Observation result contains a credential');
     const asOfMs = Math.min(...sample.screeners.map(({ batches }) => batches[0].asOfMs ?? Infinity));
     const entry = {

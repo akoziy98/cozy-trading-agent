@@ -24,7 +24,7 @@ if (args.length && (args.length !== 2 || args[0] !== '--cycles' ||
   let selectedThread = threadId;
   const observer = {
     async decide(input, turnSignal) {
-      if (input.pine && !pinePolicy) {
+      if (!pinePolicy && (input.pine || input.screeners.some(({ pineSelection }) => pineSelection))) {
         pinePolicy = true;
         selectedThread = model?.threadId ?? selectedThread;
         await model?.close();

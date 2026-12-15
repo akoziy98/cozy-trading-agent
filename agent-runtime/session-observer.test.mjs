@@ -354,3 +354,86 @@ test('a stop during analysis aborts the turn and fences its journal result', asy
   assert.equal(interrupted, true);
   assert.deepEqual(writes, []);
 });
+
+test('a named Pine screen filters before model input and preserves independent watch coverage', async () => {
+  const { fetchImpl: request } = fixture();
+  const reference = { workspaceId: agentId, indicatorId: 'b58' };
+  const unrelated = { ...reference, indicatorId: 'other' };
+  const rule = { ...reference, plotId: 'state', min: 1 };
+  const name = 'B58 selection';
+  const fetchImpl = async (input, init) => {
+    const response = await request(input, init);
+    const url = new URL(input);
+    if (!url.pathname.endsWith('/session-context')) return response;
+    const data = await response.json();
+    data.watchlist = [{ symbol: 'ETHUSDT' }];
+    data.marketCapabilities = { watchlistBatch: true };
+    data.market.snapshotId = 'common-generation';
+    data.market.rows = (url.searchParams.has('symbols') ? ['ETHUSDT'] : ['BTCUSDT', 'ETHUSDT']).map((symbol) =>
+      ({ symbol, metrics: { vol: 42 } }));
+    data.market.page.total = data.market.rows.length;
+    data.config = { ...data.config, customIndicators: [reference, unrelated], screenerConfigs: [{ name, config: { pineFilters: [rule] } }] };
+    data.markets = [{ name, market: data.market }];
+    return Response.json(data);
+  };
+  const { observations } = await runSessionObserver({
+    origin, agentId, token, fetchImpl, maxCycles: 1,
+    readStrategyPine: Object.assign(async ({ screeners }) => {
+      const asOfMs = Date.now();
+      assert.deepEqual(screeners, [{ name, symbols: ['ETHUSDT', 'BTCUSDT'] }]);
+      return { screeners: [{ name, selectionComplete: true, complete: true, columns: [{
+        id: 'state-bit', name: 'State', timeframe: '5m', reference: { ...reference, plotId: 'state' },
+      }, { id: 'expired', name: 'Expired definition', timeframe: '5m', reference: { ...unrelated, plotId: 'state' } }],
+      rows: screeners[0].symbols.map((symbol) => ({ symbol, indicators: { 'state-bit': {
+        status: 'ready', value: symbol === 'BTCUSDT' ? 1 : 0, asOfMs, candleOpenTimeMs: asOfMs - asOfMs % 300_000,
+      }, expired: { status: 'ready', value: 100, asOfMs, candleOpenTimeMs: asOfMs - asOfMs % 300_000 } } })) }] };
+    }, { isCurrent: () => false, isColumnCurrent: (_result, { id }) => id === 'state-bit' }),
+    observer: { async decide(input) {
+      assert.deepEqual(input.screeners[0].rows.map(({ symbol }) => symbol), ['BTCUSDT']);
+      assert.deepEqual(input.screeners[0].pineSelection, { marketTotal: 2, candidates: 2, evaluated: 2, matched: 1, complete: true });
+      assert.equal(input.watched[0].screeners[0].rows[0].symbol, 'ETHUSDT');
+      assert.deepEqual(input.pine.screeners[0].columns.map(({ id }) => id), ['state-bit']);
+      return waitDecision;
+    } },
+    signal: AbortSignal.timeout(4_000),
+  });
+  assert.equal(observations, 1);
+});
+
+test('observation distinguishes a checked empty Pine selection from unavailable Pine data', async () => {
+  const reference = { workspaceId: agentId, indicatorId: 'b58' };
+  for (const scenario of ['no Pine', 'no match', 'empty market', 'stale market']) {
+    const { writes, fetchImpl: request } = fixture();
+    const { observations } = await runSessionObserver({
+      origin, agentId, token, maxCycles: 1,
+      fetchImpl: async (url, init) => {
+        const response = await request(url, init);
+        if (!new URL(url).pathname.endsWith('/session-context')) return response;
+        const data = await response.json();
+        data.config.customIndicators = [reference];
+        data.config.screenerConfig = { pineFilters: [{ ...reference, plotId: 'state', min: 1 }] };
+        if (scenario.endsWith('market')) {
+          data.market.page.total = 0;
+          data.market.rows = [];
+          data.market.snapshotStatus = scenario === 'stale market' ? 'stale' : 'fresh';
+        }
+        return Response.json(data);
+      },
+      ...(scenario === 'no match' && { readStrategyPine: async () => {
+        const asOfMs = Date.now();
+        return { screeners: [{ selectionComplete: true, complete: true, columns: [{
+          id: 'state', name: 'State', timeframe: '5m', reference: { ...reference, plotId: 'state' },
+        }], rows: [{ symbol: 'BTCUSDT', indicators: { state: {
+          status: 'ready', value: 0, asOfMs, candleOpenTimeMs: asOfMs - asOfMs % 300_000,
+        } } }] }] };
+      } }),
+      observer: { async decide() { assert.fail('an unvalidated candidate must not reach the model'); } },
+      signal: AbortSignal.timeout(4_000),
+    });
+    assert.equal(observations, 1);
+    assert.equal(writes[0].action, 'wait');
+    const expected = new Map([['no match', 'По фильтрам Pine сейчас нет кандидатов.'],
+      ['empty market', 'По фильтрам скринера сейчас нет кандидатов.']]);
+    assert.equal(writes[0].explanation, expected.get(scenario) ?? 'Правила Pine проверены не по всем строкам. Покрытие выборки неполное.', scenario);
+  }
+});

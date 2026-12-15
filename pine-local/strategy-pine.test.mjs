@@ -74,3 +74,28 @@ test('active strategy resolves scoped saved Pine, reads enabled and discovered p
   assert.equal(last.selectionComplete, false);
   assert.deepEqual(last.rows, []);
 });
+
+test('current observation columns survive an unrelated missing definition while strict evidence remains invalid', async (t) => {
+  const unrelated = 'unrelated missing indicator';
+  const series = { source: 'nlpinfo-screener', exchange: 'bybit', market: 'linear', timeframe: '5m', symbol: 'BTCUSDT' };
+  const candle = { openTime, eventTime: clock };
+  const read = createStrategyPineReader({ origin: 'https://cozy.invalid', token, agentId, now: () => clock,
+    fetchImpl: async (url) => new URL(url).pathname.endsWith('/' + encodeURIComponent(indicatorId))
+      ? Response.json(makeSaved({}, ['fast'])) : new Response(null, { status: 404 }),
+    openCandles: () => ({ snapshot: () => ({ key: series, candles: [candle], liveConnected: true, historyComplete: true, liveCurrent: true }), close() {} }),
+    openEngine: () => ({ async evaluate() {
+      return { status: 'ready', asOf: clock, plots: [{ meta: { id: 'fast', title: 'Fast' }, points: [{ time: openTime, value: 1 }] }] };
+    }, close() {} }),
+  });
+  t.after(() => read.close());
+  const result = await read({ agentId, revision: 1, references: [{ workspaceId, indicatorId }, { workspaceId, indicatorId: unrelated }],
+    screeners: [{ name: 'Signals', symbols: ['BTCUSDT'] }] });
+  const [column] = result.screeners[0].columns;
+  assert.equal(read.isCurrent(result), false);
+  assert.equal(read.fingerprint(result), undefined);
+  assert.equal(read.isColumnCurrent(result, column), true);
+  assert.equal(read.isColumnCurrent(result, { reference: { workspaceId, indicatorId: unrelated, plotId: 'fast' } }), false);
+  assert.equal(read.isColumnCurrent(result, { reference: { workspaceId, indicatorId, plotId: 'not-selected' } }), false);
+  await read.clear();
+  assert.equal(read.isColumnCurrent(result, column), false);
+});

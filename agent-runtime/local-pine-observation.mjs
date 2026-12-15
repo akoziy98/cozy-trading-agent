@@ -53,10 +53,11 @@ export async function collectLocalPine(input, { agentId, readPine, signal, timeo
 const label = (value, limit) => typeof value === 'string' && value.trim().length > 0 && value.length <= limit &&
   !/[\x00-\x1f\x7f]/u.test(value);
 
-function columnsFor(source, limit) {
+function columnsFor(source, limit, isColumnCurrent) {
   if (!Array.isArray(source?.columns)) return undefined;
   const seen = new Set();
   return source.columns.slice(0, limit).flatMap((column) => {
+    if (isColumnCurrent?.(column) === false) return [];
     const { id, name, timeframe } = column ?? {};
     if (typeof id !== 'string' || !indicatorId.test(id) || seen.has(id) || !label(name, 200) ||
         typeof timeframe !== 'string' || !Object.hasOwn(candleDurations, timeframe)) return [];
@@ -85,19 +86,67 @@ function cellFor({ id, timeframe }, entry, now, maxValueAgeMs) {
     ...(asOfMs !== undefined && { asOfMs }), ...(candleOpenTimeMs !== undefined && { candleOpenTimeMs }) };
 }
 
+export function hasObservationPineSelection(selection) {
+  return Boolean(selection?.pineFilters?.length || selection?.pineSort);
+}
+
+function referenceKey(reference) {
+  const { workspaceId, indicatorId, plotId } = reference ?? {};
+  if ([workspaceId, indicatorId, plotId].every((part) => typeof part === 'string' && part.length > 0))
+    return JSON.stringify([workspaceId.toLowerCase(), indicatorId, plotId]);
+}
+
+function applyPineSelection(screener, candidates, columns, rawColumns) {
+  const { pineFilters = [], pineSort } = screener.selection;
+  const references = new Map();
+  for (const { id } of columns ?? []) {
+    const matching = rawColumns.filter((column) => column?.id === id);
+    const key = matching.length === 1 ? referenceKey(matching[0].reference) : undefined;
+    if (key) references.set(key, references.has(key) ? undefined : id);
+  }
+  const filterColumns = pineFilters.map((rule) => references.get(referenceKey(rule)));
+  const sortColumn = pineSort && references.get(referenceKey(pineSort));
+  const readings = new Map(candidates.map(({ symbol, indicators }) => [symbol,
+    new Map(indicators.filter(({ status }) => status === 'ready').map(({ id, value }) => [id, value]))]));
+  const { rows, total, complete: marketComplete } = screener;
+  const marketTotal = total ?? rows.length;
+  const matched = [];
+  let evaluated = 0;
+  let ranked = 0;
+  for (const row of rows) {
+    const values = readings.get(row.symbol);
+    const checks = filterColumns.map((column) => values?.get(column));
+    if (checks.some((value) => value === undefined)) continue;
+    evaluated += 1;
+    if (!pineFilters.every(({ min, max }, index) => (min === undefined || checks[index] >= min) &&
+      (max === undefined || checks[index] <= max))) continue;
+    const rank = values?.get(sortColumn);
+    if (rank !== undefined) ranked += 1;
+    matched.push({ row, rank });
+  }
+  if (pineSort) {
+    const direction = pineSort.direction === 'desc' ? -1 : 1;
+    matched.sort((left, right) => left.rank === undefined ? Number(right.rank !== undefined) :
+      right.rank === undefined ? -1 : direction * (left.rank - right.rank));
+  }
+  const complete = marketComplete === true && evaluated === marketTotal && (!pineSort || ranked === matched.length);
+  screener.rows = matched.map(({ row }) => row);
+  screener.complete = complete;
+  screener.pineSelection = { marketTotal, candidates: rows.length, evaluated, matched: matched.length,
+    ...(pineSort && { ranked }), complete };
+}
+
 export function attachLocalPine(input, collected, maxInputBytes, {
-  nowMs = Date.now(), maxValueAgeMs = Infinity, strategySelection = false,
+  nowMs = Date.now(), maxValueAgeMs = Infinity, strategySelection = false, applySelection = false, isColumnCurrent,
 } = {}) {
-  const budget = Math.min(strategySelection ? maxStrategyPineBytes : maxPineBytes,
-    maxInputBytes - bytes(input) - Buffer.byteLength(',"pine":'));
   const remote = Array.isArray(collected.response?.screeners) ? collected.response.screeners : [];
   const eligible = scopes(input);
-  const items = eligible.map(({ name, symbols }) => {
+  const items = eligible.map(({ name, symbols }, index) => {
     const requested = collected.screeners.find((scope) => scope.name === name)?.symbols ?? [];
     const allowed = new Set(symbols);
     const matched = remote.filter((scope) => scope?.name === name);
     const source = matched.length === 1 ? matched[0] : undefined;
-    const columns = columnsFor(source, strategySelection ? 64 : 32);
+    const columns = columnsFor(source, strategySelection ? 64 : 32, isColumnCurrent);
     const scope = {
       ...named(name), status: 'unavailable', columns: columns ?? [], rows: [],
       coverage: { eligible: symbols.length, requested: requested.length, returned: requested.length, complete: false },
@@ -106,17 +155,28 @@ export function attachLocalPine(input, collected, maxInputBytes, {
     };
     const bySymbol = new Map(Array.isArray(source?.rows) ? source.rows.flatMap((row) =>
       ticker(row?.symbol) ? [[row.symbol, row.indicators]] : []) : []);
-    const candidates = columns?.length ? requested.flatMap((symbol) => {
+    let candidates = columns?.length ? requested.flatMap((symbol) => {
       if (!allowed.has(symbol) || !bySymbol.has(symbol)) return [];
       const indicators = bySymbol.get(symbol);
       return [{ symbol, indicators: columns.map((column) =>
         cellFor(column, indicators && typeof indicators === 'object' && Object.hasOwn(indicators, column.id)
           ? indicators[column.id] : undefined, nowMs, maxValueAgeMs)) }];
     }) : [];
+    const screener = input.screeners[index];
+    if (applySelection && hasObservationPineSelection(screener.selection)) {
+      applyPineSelection(screener, candidates, columns, source?.columns ?? []);
+      const byCandidate = new Map(candidates.map((row) => [row.symbol, row]));
+      const retained = new Set([...input.watchlist, ...screener.rows].map(({ symbol }) => symbol));
+      candidates = [...retained].flatMap((symbol) => byCandidate.has(symbol) ? [byCandidate.get(symbol)] : []);
+      scope.coverage.eligible = retained.size;
+      scope.coverage.requested = requested.filter((symbol) => retained.has(symbol)).length;
+    }
     return { scope, candidates, configured: columns?.length > 0,
       sourceComplete: source?.complete !== false && columns?.length === source?.columns?.length,
       notConfigured: source?.configured !== true && columns?.length === 0 && source?.columns?.length === 0 };
   });
+  const budget = Math.min(strategySelection ? maxStrategyPineBytes : maxPineBytes,
+    maxInputBytes - bytes(input) - Buffer.byteLength(',"pine":'));
   const pine = { status: 'unavailable', screeners: items.map(({ scope }) => scope) };
   if (strategySelection) {
     // The strategy selects the same indicators for every screener. Share identical catalogs in the prompt.
