@@ -164,7 +164,10 @@ function buildModelInput(sample, recent) {
     sampledAt: new Date(sample.sampledAt).toISOString(),
     config: { name, strategy, entryCriteria, exitCriteria, customParameters, checkIntervalSeconds, targetHoldSeconds, limits },
     screeners: sample.screeners.map(({ name, selection, batches, total, complete }) => ({
-      name, selection, total, complete, ...dates(batches[0]), rows: batches.flatMap(project),
+      name, selection, total,
+      complete: complete && (!hasObservationPineSelection(selection) ||
+        batches.every(({ snapshotStatus }) => snapshotStatus === 'fresh')),
+      ...dates(batches[0]), rows: batches.flatMap(project),
     })),
     watchlist: sample.watchlist,
     watched: sample.watched.map(({ symbol, windows }) => ({
@@ -281,11 +284,12 @@ export async function runSessionObserver({
       const pine = pineReader
         ? await collectLocalPine(input, { agentId, readPine: pineReader, signal: jobSignal }) : { screeners: [] };
       if (jobSignal.aborted) return;
-      if (usesSelectionRules && references?.length && pine.response && readStrategyPine?.isCurrent?.(pine.response) === false)
-        pine.response = undefined;
+      const isColumnCurrent = usesSelectionRules && references?.length && readStrategyPine?.isColumnCurrent
+        ? (column) => readStrategyPine.isColumnCurrent(pine.response, column) : undefined;
       // The market can become stale while the optional local process responds.
       input = buildModelInput(sample, recent);
-      attachLocalPine(input, pine, maxModelInputBytes, { strategySelection: Boolean(references?.length), applySelection: true });
+      attachLocalPine(input, pine, maxModelInputBytes,
+        { strategySelection: Boolean(references?.length), applySelection: true, isColumnCurrent });
     }
     if (JSON.stringify(input).includes(token)) throw new Error('Observation context contains a credential');
     const rows = [...input.screeners.flatMap(({ rows }) => rows),
@@ -303,7 +307,8 @@ export async function runSessionObserver({
     // source is unavailable. Opt-in sessions always keep free text out of Cozy.
     const incompleteSelection = input.screeners.some(({ pineSelection }) => pineSelection && !pineSelection.complete);
     let safePineExplanation = hasUsedPine ? pineJournalExplanation : undefined;
-    if (usesSelectionRules && !freshlySeen.size) safePineExplanation = 'По фильтрам Pine сейчас нет кандидатов.';
+    if (usesSelectionRules && !freshlySeen.size) safePineExplanation = emptySelection
+      ? 'По фильтрам скринера сейчас нет кандидатов.' : 'По фильтрам Pine сейчас нет кандидатов.';
     if (incompleteSelection) safePineExplanation = partialPineSelection;
     const value = observation(decision, input, freshlySeen, safePineExplanation);
     if (JSON.stringify(value).includes(token)) throw new Error('Observation result contains a credential');

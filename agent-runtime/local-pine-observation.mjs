@@ -53,10 +53,11 @@ export async function collectLocalPine(input, { agentId, readPine, signal, timeo
 const label = (value, limit) => typeof value === 'string' && value.trim().length > 0 && value.length <= limit &&
   !/[\x00-\x1f\x7f]/u.test(value);
 
-function columnsFor(source, limit) {
+function columnsFor(source, limit, isColumnCurrent) {
   if (!Array.isArray(source?.columns)) return undefined;
   const seen = new Set();
   return source.columns.slice(0, limit).flatMap((column) => {
+    if (isColumnCurrent?.(column) === false) return [];
     const { id, name, timeframe } = column ?? {};
     if (typeof id !== 'string' || !indicatorId.test(id) || seen.has(id) || !label(name, 200) ||
         typeof timeframe !== 'string' || !Object.hasOwn(candleDurations, timeframe)) return [];
@@ -136,7 +137,7 @@ function applyPineSelection(screener, candidates, columns, rawColumns) {
 }
 
 export function attachLocalPine(input, collected, maxInputBytes, {
-  nowMs = Date.now(), maxValueAgeMs = Infinity, strategySelection = false, applySelection = false,
+  nowMs = Date.now(), maxValueAgeMs = Infinity, strategySelection = false, applySelection = false, isColumnCurrent,
 } = {}) {
   const remote = Array.isArray(collected.response?.screeners) ? collected.response.screeners : [];
   const eligible = scopes(input);
@@ -145,7 +146,7 @@ export function attachLocalPine(input, collected, maxInputBytes, {
     const allowed = new Set(symbols);
     const matched = remote.filter((scope) => scope?.name === name);
     const source = matched.length === 1 ? matched[0] : undefined;
-    const columns = columnsFor(source, strategySelection ? 64 : 32);
+    const columns = columnsFor(source, strategySelection ? 64 : 32, isColumnCurrent);
     const scope = {
       ...named(name), status: 'unavailable', columns: columns ?? [], rows: [],
       coverage: { eligible: symbols.length, requested: requested.length, returned: requested.length, complete: false },
