@@ -1,6 +1,7 @@
-import { mkdir, open, unlink } from 'node:fs/promises';
+import { mkdir } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { acquireRecoverableLock } from '../../agent-runtime/recoverable-lock.mjs';
 
 const accountLocksDirectory = join(homedir(), '.config/cozy/runtimes/.bybit-accounts');
 
@@ -10,9 +11,8 @@ export async function acquireBybitAccountLock({ environment, accountUid, directo
   }
   await mkdir(directory, { recursive: true, mode: 0o700 });
   const path = join(directory, `${environment}-${accountUid}.lock`);
-  let handle;
   try {
-    handle = await open(path, 'wx', 0o600);
+    return await acquireRecoverableLock(path);
   } catch (error) {
     if (error.code !== 'EEXIST') throw error;
     const conflict = new Error('Another local Cozy runtime already holds this Bybit account. Stop that runtime or use a different Bybit subaccount.');
@@ -20,21 +20,4 @@ export async function acquireBybitAccountLock({ environment, accountUid, directo
     throw conflict;
   }
 
-  let closing;
-  async function release() {
-    closing ??= (async () => {
-      await handle.close();
-      await unlink(path);
-    })();
-    return closing;
-  }
-
-  try {
-    // Keep an operator-visible PID if the process exits without its shutdown handler.
-    await handle.writeFile(`${process.pid}\n`);
-    return release;
-  } catch (error) {
-    await release();
-    throw error;
-  }
 }

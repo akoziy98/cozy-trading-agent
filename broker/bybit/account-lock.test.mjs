@@ -23,5 +23,5 @@ test('only one writer can claim an account UID and release allows the next write
   await Promise.all([acquired[0].value(), acquired[0].value()]);
   const releaseNext = await acquireBybitAccountLock(account);
   await Promise.all([releaseOther(), releaseTestnet(), releaseNext()]);
-  assert.deepEqual(await readdir(directory), []);
+  assert.deepEqual((await readdir(directory)).filter((entry) => !entry.endsWith('.lock.sqlite')), []);
 });

@@ -693,6 +693,46 @@ test('revoking trade authorization while a protective exit is queued prevents an
   assert(wire.events.some(({ kind, reason }) => kind === 'block' && reason === 'tradeNotAuthorized'));
 });
 
+test('strategy recovery fences independent risk before sending any exit for held positions', async (t) => {
+  const { start } = await fixture(t);
+  const { broker, account } = brokerFixture();
+  account.positions.push({ symbol: 'BTCUSDT', positionIdx: 0, ownerAgentId: agentId, size: '1',
+    unrealizedPnlUsdt: '-2', openedAtMs: baseTime - 5_000 });
+  let submissions = 0;
+  broker.submit = async () => { submissions++; };
+  const recovery = { async reconcile() { return false; }, canWrite() { return false; } };
+  const { runtime, wire } = await start(agentId, { enforceRisk: true, decide() {}, broker, recovery });
+  enableRisk(wire);
+  await sync(runtime);
+  await runtime.superviseRisk();
+  assert.equal(submissions, 0);
+});
+
+test('a stateful take-profit uses the full-close limit contract for the verified position size', async (t) => {
+  const { start } = await fixture(t);
+  const { broker, account } = brokerFixture();
+  const scope = { symbol: 'BTCUSDT', positionIdx: 0 };
+  account.positions.push({ ...scope, ownerAgentId: agentId, side: 'Buy', size: '1', notionalUsdt: '100',
+    unrealizedPnlUsdt: '0', openedAtMs: baseTime - 5_000 });
+  let submitted;
+  broker.strategyLimitTerms = async () => ({ quantity: '1', price: '110', timeInForce: 'PostOnly' });
+  broker.submit = async ({ intent }) => { submitted = intent; };
+  const recovery = {
+    async reconcile() { return true; }, canWrite() { return true; }, checkFor() { return {}; },
+    async decide() { return { scope, proposal: { action: 'take_profit', cause: 'take_profit',
+      request: { side: 'Sell', price: '110', quantity: '1' } } }; },
+    stage() { return { decisionId: 'c0ffee00-1000-4000-8000-000000000022', staged: true }; },
+  };
+  const { runtime, wire } = await start(agentId, { enforceRisk: true, decide() {}, broker, recovery });
+  enableRisk(wire);
+  wire.context.config.customParameters = [{ name: 'AllowRestingLimits', value: 1 }];
+  await sync(runtime);
+  await runtime.superviseRisk();
+  assert.equal(submitted?.action, 'close');
+  assert.deepEqual(submitted?.limitOrder, { quantity: '1', price: '110', timeInForce: 'PostOnly' });
+  assert.equal(submitted?.reduceOnly, true);
+});
+
 test('enforces the hold limit while the model is pending and interrupts that turn', async (t) => {
   const { start } = await fixture(t);
   const { broker, calls, account } = brokerFixture();

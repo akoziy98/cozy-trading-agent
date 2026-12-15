@@ -19,6 +19,7 @@ const specSchema = z.strictObject({
     stopAfterSeconds: duration, profitableAfterSeconds: duration,
     minEntryParameter: parameterName, recoveryParameter: parameterName,
   }).optional(),
+  strategyState: z.strictObject({ kind: z.literal('block58'), version: z.literal(1) }).optional(),
 });
 const targetSchema = z.object({
   agentId: z.uuid(), revision: z.number().int().positive(),
@@ -87,6 +88,8 @@ export function readCountertrendPolicy(plan, config) {
 export function buildStrategyPreparation(spec, target) {
   const { agentId, revision, config } = targetSchema.parse(target);
   const settings = specSchema.parse(spec);
+  if (settings.strategyState && (settings.countertrendExit || settings.reversalEntryCriteria))
+    throw new Error('Block 58 has its own entry and exit rules. Use its strategy state without other execution policies.');
   readReversalEntryCriteria(settings, config);
   readCountertrendPolicy(settings, config);
   return { schemaVersion: 1, agentId, revision, configHash: configHash(config), ...settings };
@@ -106,6 +109,7 @@ export async function loadStrategyPreparation(path, target) {
   readReversalEntryCriteria(plan, target.config);
   readCountertrendPolicy(plan, target.config);
   if (plan.countertrendExit) Object.freeze(plan.countertrendExit);
+  if (plan.strategyState) Object.freeze(plan.strategyState);
   Object.freeze(plan.metrics);
   return Object.freeze(plan);
 }

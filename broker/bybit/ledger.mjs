@@ -16,9 +16,11 @@ const orderLinkIdPattern = /^[A-Za-z0-9_-]{1,36}$/;
 const referencePattern = /^[A-Za-z0-9_.:-]{1,240}$/;
 const decimal = /^\d{1,40}(?:\.\d{1,40})?$/;
 const recordKeys = ['kind', 'ref', 'symbol', 'orderLinkId', 'orderId', 'decisionId', 'operationId', 'body', 'preparedAt', 'priorPosition',
-  'entrySetup', 'entryPriceDeltaPct', 'revision', 'entryNotionalUsdt'];
+  'entrySetup', 'entryPriceDeltaPct', 'revision', 'entryNotionalUsdt', 'strategyTracked'];
 const eventFields = ['decisionId', 'symbol', 'orderId', 'orderLinkId', 'status', 'filledQuantity', 'revision'];
 const eventStatuses = ['accepted', 'partial', 'filled', 'cancelled', 'rejected'];
+const receiptKeys = ['status', 'orderId', 'filledQuantity', 'averageFillPrice', 'updatedAt', 'accepted', 'external',
+  'decisionId', 'symbol', 'positionIdx', 'observedAt'];
 const positionKeys = ['symbol', 'positionIdx', 'side', 'size'];
 const positionFields = [...positionKeys, 'seq', 'openedAtMs', 'openedAfterMs', 'openedBeforeMs', 'entrySetup', 'entryPriceDeltaPct'];
 const entrySetups = new Set(['continuation', 'reversal']);
@@ -79,7 +81,7 @@ function normalizeRecord(input) {
   const invalid = () => new LedgerError('invalidRecord', 'Invalid broker ledger record');
   if (!hasKeys(input, recordKeys)) throw invalid();
   const { kind, ref, symbol, orderLinkId, orderId, decisionId, operationId, body, preparedAt, priorPosition,
-    entrySetup, entryPriceDeltaPct, revision, entryNotionalUsdt } = input;
+    entrySetup, entryPriceDeltaPct, revision, entryNotionalUsdt, strategyTracked } = input;
   if (!['create', 'cancel'].includes(kind) || !matches(ref, referencePattern) || !matches(symbol, symbolPattern) ||
       (orderLinkId !== undefined && !matches(orderLinkId, orderLinkIdPattern)) ||
       (orderId !== undefined && !matches(orderId, orderIdPattern)) ||
@@ -140,6 +142,10 @@ function normalizeRecord(input) {
         !/[1-9]/.test(entryNotionalUsdt)) throw invalid();
     normalized.entryNotionalUsdt = entryNotionalUsdt;
   }
+  if (strategyTracked !== undefined) {
+    if (kind !== 'cancel' || strategyTracked !== true) throw invalid();
+    normalized.strategyTracked = true;
+  }
   return normalized;
 }
 
@@ -149,6 +155,19 @@ function normalizeEvent(event) {
       !eventStatuses.includes(event.status) || !matches(event.filledQuantity, decimal) ||
       (event.revision !== undefined && (!Number.isSafeInteger(event.revision) || event.revision < 1))) throw corrupt();
   return { ...event };
+}
+
+function normalizeReceipt(receipt) {
+  if (!hasKeys(receipt, receiptKeys) || !['filled', 'cancelled', 'rejected', 'not_dispatched'].includes(receipt.status) ||
+      !matches(receipt.filledQuantity, decimal) ||
+      (receipt.orderId !== undefined && !matches(receipt.orderId, ackOrderIdPattern)) ||
+      (receipt.averageFillPrice !== undefined && !matches(receipt.averageFillPrice, decimal)) ||
+      (receipt.updatedAt !== undefined && (!Number.isSafeInteger(receipt.updatedAt) || receipt.updatedAt <= 0)) ||
+      (receipt.accepted !== undefined && typeof receipt.accepted !== 'boolean') ||
+      (receipt.decisionId !== undefined && (!matches(receipt.decisionId, referencePattern) || !matches(receipt.symbol, symbolPattern) ||
+        ![0, 1, 2].includes(receipt.positionIdx) || !Number.isSafeInteger(receipt.observedAt) || receipt.observedAt < 1)) ||
+      (receipt.external !== undefined && receipt.external !== true)) throw corrupt();
+  return { ...receipt };
 }
 
 const eventDecision = (record) => record.kind === 'create' ? record.decisionId : record.operationId;
@@ -177,7 +196,7 @@ function decode(text, expectedIdentity) {
     if (data.identity !== expectedIdentity) throw identityMismatch();
     const entries = new Map();
     for (const stored of data.entries) {
-      const { orderEvent, eventDelivered, ...entry } = stored;
+      const { orderEvent, eventDelivered, strategyReceipt, ...entry } = stored;
       const event = orderEvent === undefined ? undefined : normalizeEvent(orderEvent);
       if ((!event && eventDelivered !== undefined) || (event && typeof eventDelivered !== 'boolean') ||
           (eventDelivered && !entry.record)) throw corrupt();
@@ -211,6 +230,10 @@ function decode(text, expectedIdentity) {
         entries.set(entry.ref, { ref: entry.ref, fingerprint: entry.fingerprint });
       }
       if (event) Object.assign(entries.get(entry.ref), { orderEvent: event, eventDelivered });
+      if (strategyReceipt !== undefined) {
+        if (active) throw corrupt();
+        entries.get(entry.ref).strategyReceipt = normalizeReceipt(strategyReceipt);
+      }
     }
     return entries;
   } catch (error) {
@@ -373,6 +396,15 @@ export async function openBrokerLedger({ stateDirectory, identity }) {
       checkUsable();
       return entries.has(ref);
     },
+    receipt(ref) {
+      checkUsable();
+      const receipt = entries.get(ref)?.strategyReceipt;
+      return receipt && { ...receipt };
+    },
+    strategyReceipts() {
+      checkUsable();
+      return [...entries.values()].flatMap(({ strategyReceipt }) => strategyReceipt?.decisionId ? [{ ...strategyReceipt }] : []);
+    },
     getPosition(symbol, positionIdx) {
       const position = lastInScope(symbol, positionIdx)?.position;
       return position ? { ...position } : undefined;
@@ -445,15 +477,17 @@ export async function openBrokerLedger({ stateDirectory, identity }) {
         return new Map(entries).set(ref, completed);
       });
     },
-    async complete(ref, position, disputed = false) {
+    async complete(ref, position, disputed = false, strategyReceipt) {
       checkUsable();
+      const receipt = strategyReceipt === undefined ? undefined : normalizeReceipt(strategyReceipt);
       return change(() => {
         const previous = entries.get(ref);
         if (!previous) throw new LedgerError('unknownReference', 'Unknown broker ledger reference');
         if (!previous.record) return undefined;
         if (disputed && position !== null) throw corrupt();
         const completed = { ref, fingerprint: previous.fingerprint,
-          ...(previous.orderEvent && !previous.eventDelivered && { orderEvent: previous.orderEvent, eventDelivered: false }) };
+          ...(previous.orderEvent && !previous.eventDelivered && { orderEvent: previous.orderEvent, eventDelivered: false }),
+          ...(receipt && { strategyReceipt: receipt }) };
         if (position === undefined) return new Map(entries).set(ref, completed);
         const { kind, symbol, preparedAt, body, priorPosition } = previous.record;
         if (kind !== 'create' || !preparedAt || ![0, 1, 2].includes(body?.positionIdx)) throw corrupt();

@@ -12,6 +12,13 @@ bybit-broker-ledger.json
 runtime.lock
 identity.json
 identity.*.tmp
+strategy-binding.json
+strategy-binding.*.tmp
+**/strategy/state.sqlite*
+**/strategy/status/
+*.lock.reclaim/
+*.lock.sqlite*
+*.lock.*.tmp
 stop.json
 stop.*.tmp
 operation-*.json

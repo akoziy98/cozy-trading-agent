@@ -101,9 +101,94 @@ If only one algorithm is enabled, the runtime selects it automatically. If sever
 
 The runtime requests a launch token automatically. In trading mode, it receives the saved Bybit keys once approval is confirmed and passes them directly to the [bundled broker](../broker/bybit/README.md). Keep them out of the environment file and MCP. The saved key needs the `ContractTrade` permission. The browser continues to sign its own orders separately.
 
-The built-in trading runtime manages every USDT perpetual position on the connected account, including positions opened manually. API keys from the same account share one UID. To run algorithms in parallel, connect different Bybit subaccounts in separate Cozy profiles.
+In standard built-in mode the runtime manages every USDT perpetual position on the connected account, including positions opened manually. API keys from the same account share one UID. To run algorithms in parallel, connect different Bybit subaccounts in separate Cozy profiles.
 
 Built-in trading requires a [prepared strategy plan](../references/trading.md#launch-the-trading-runtime). The plan is bound to the active revision and determines which metrics and history the model receives. The built-in Codex module can send live orders when risk limits are set and trading approval is active. Use `--check-connection` to verify the connection. To load another trusted module, set `COZY_RUNTIME_ADAPTER`. `model-api-observe.mjs` is an observation adapter.
+
+### Block 58 strategy recovery
+
+Block 58 runs its own order and recovery rules in the built-in trading runtime. To opt in, save this specification, generate a fresh plan for the active revision with `prepare-strategy.mjs`, then pass the plan to `run.mjs --strategy-plan`. Use the usual owner approval and risk settings. [Plan preparation and launch](../references/trading.md#launch-the-trading-runtime)
+
+This mode automates ETHUSDT slots that pass recovery. Positions and orders on other instruments stay under manual control and still count toward account limits. Use a dedicated subaccount if those instruments require separate automation.
+
+```json
+{
+  "metrics": ["current_price"],
+  "historySamples": 0,
+  "strategyState": { "kind": "block58", "version": 1 }
+}
+```
+
+In **Screener selections**, create one named selection, for example `B58 ETHUSDT`, and use this configuration.
+
+```json
+{
+  "schemaVersion": 1,
+  "exchange": "bybit",
+  "market": "linear",
+  "timeframe": 5,
+  "rollingPeriod": 5,
+  "frequencyFeatureBase": "60000",
+  "symbols": ["ETHUSDT"],
+  "filters": []
+}
+```
+
+Attach one saved Block 58 edition of `bullbear_3` in **Strategy → Custom indicators**, for example **BullBear — Block 58**. Enable it for the screener with a 5-minute Pine timeframe. Select all eight plots `B58_STATE`, `B58_SIGNAL`, `B58_BAR_CLOSE_MS`, `B58_ZONE_BORN_MS`, `B58_TOP_5M`, `B58_BOTTOM_5M`, `B58_ATR_5M`, and `B58_OUTSIDE`. Verify that `B58_BAR_CLOSE_MS` gives the latest confirmed 5-minute close in Unix milliseconds. [Local Pine setup](../pine-local/README.md) · [Block 58 plot contract](block58-strategy.mjs)
+
+| Numeric strategy parameter | Example | Meaning |
+| --- | ---: | --- |
+| `AllowRestingLimits` | `1` | Required for resting orders. |
+| `OrderQtyEth` | `0.02` | Quantity in ETH. Set it to fit the instrument's order step and the agent's risk limits. |
+| `ZoneLifeBars` | `120` | Lifetime from the zone's first close, in 5-minute bars. |
+| `TakeInsideAtr` | `0.5` | Take-profit distance in signal ATR units inside the envelope. |
+| `TakeOutsideAtr` | `2.0` | Take-profit distance outside the envelope. |
+| `StopAtr` | `2.5` | Candle stop distance in signal ATR units. |
+| `MaxEntriesPerSide` | `2` | Limit on accepted entries per side within one zone. |
+
+Keep the same runtime directory across stops, restarts, and revisions. The default is `~/.config/cozy/runtimes/<id>` and `COZY_RUNTIME_STATE_DIR` overrides it. The SQLite database retains strategy state and the Bybit ledger retains submission and receipt records. The status files are generated views. Check `generatedAt` when using a local status file, and use **Strategy recovery** in the AI agents widget for the current Cozy report. [State and status export](strategy-state.mjs)
+
+```text
+identity.json
+strategy-binding.json
+bybit-broker-ledger.json
+strategy/state.sqlite
+strategy/status/recovery.json
+strategy/status/linear/ETHUSDT.json
+```
+
+On the first run, automated management starts from a verified flat slot with no working orders or unresolved requests. On resume, the runtime verifies the account and position mode and checks positions, orders, and executions against saved state before it can trade. A new entry needs an eligible close after recovery. Unexpected changes can place a slot under manual control. Incomplete evidence leaves it in reconciliation. If a previously provisioned store or ledger is missing, restore the saved state and reconcile it before trading. [Recovery and return of control](../references/trading.md#block-58-operator-actions)
+
+After restoring an older backup, use the owner Stop and Start commands to establish a fresh command version before starting the process. If the restored file lacks the current zone history, verify the slot is clear and confirm the recovery finding. Entries resume with a newly confirmed zone.
+
+To switch to a plan without persistent strategy execution, close the previous runtime, enable the algorithm in Cozy, and run a one-time check with the current Block 58 plan.
+
+```sh
+node --env-file=/absolute/path/to/profile.env agent-runtime/run.mjs \
+  --strategy-plan /absolute/path/to/block58-plan.json --disable-strategy-state
+```
+
+This command requires clear strategy slots and resolved holds, preserves the database, and exits after verification. Re-enabling the stateful plan starts a fresh zone baseline in the same store.
+
+### Recover an interrupted Stop
+
+If the Block 58 process exited before Cozy confirmed **Stop**, use the original runtime directory and a private environment file for the recovery command. Use the same Cozy origin, agent UUID and profile token, and a separate read-only Bybit key for the same account and environment. Set `COZY_RUNTIME_STATE_DIR` in the file if the original process used it.
+
+```dotenv
+COZY_API_ORIGIN=https://cozy.marketmaking.tech
+COZY_AGENT_ID=AGENT_UUID
+COZY_MCP_TOKEN=cozy_agent_…
+COZY_MCP_BYBIT_API_KEY=READ_ONLY_API_KEY
+COZY_MCP_BYBIT_API_SECRET=API_KEY_SECRET
+```
+
+Run the command from the `cozy-trading-agent` checkout after the original process has exited.
+
+```sh
+node --env-file=/absolute/path/to/stop-recovery.env agent-runtime/run.mjs --recover-stop
+```
+
+Cozy authenticates the recovery against the existing Stop operation and the local runtime verifies the Bybit account binding. It reports open positions and working orders after two matching reads. If it cannot verify a complete, stable snapshot, Stop remains unresolved. The command uses read-only Bybit access and leaves the agent stopped. To resume trading later, use the normal owner start and launch flow with the prepared plan and the same state directory. [Stop recovery command](stop-recovery.mjs)
 
 ### Market data on model request
 

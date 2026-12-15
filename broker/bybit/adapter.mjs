@@ -18,7 +18,7 @@ function releaseOnClose(broker, release) {
 }
 
 /** Host-only factory. `connection` comes from Cozy, never from a strategy. */
-export async function createCozyBybitBroker({ agentId, stateDirectory, connection, confirmConnection, connectionCheck = false }, {
+export async function createCozyBybitBroker({ agentId, stateDirectory, connection, confirmConnection, connectionCheck = false, strategyTracking = false }, {
   makeClient = createBybitV5, makeBroker = createBybitBroker, acquireAccountLock = acquireBybitAccountLock, fetchImpl,
 } = {}) {
   if (connection?.environment !== 'mainnet' || typeof connection.connectionId !== 'string' || !connection.connectionId) {
@@ -29,7 +29,8 @@ export async function createCozyBybitBroker({ agentId, stateDirectory, connectio
   try {
     const client = makeClient({ environment, apiKey, apiSecret, origin, fetchImpl });
     const accountUid = uidOf(await client.getKeyInfo());
-    broker = await makeBroker({ environment, agentId, stateDirectory, accountUid, exclusive: true, client, confirmConnection });
+    broker = await makeBroker({ environment, agentId, stateDirectory, accountUid, exclusive: true, client, confirmConnection,
+      ...(strategyTracking && { strategyTracking }) });
     await broker.verifyAccount();
     if (connectionCheck) return broker;
     const release = await acquireAccountLock({ environment, accountUid });

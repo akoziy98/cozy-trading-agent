@@ -52,6 +52,11 @@ function termsMatch(row, body) {
     (!isResting(body) || (row.orderType === body.orderType && row.timeInForce === body.timeInForce));
 }
 
+function exactStrategyTerms(row, record) {
+  return record.kind !== 'create' || !isResting(record.body) || (sameDecimal(row.qty, record.body.qty) &&
+    [row.triggerPrice, row.takeProfit, row.stopLoss].every((level) => level === undefined || level === '' || sameDecimal(level, '0')));
+}
+
 function tradeTiming(onTiming, event) {
   if (typeof onTiming !== 'function') return;
   try { void Promise.resolve(onTiming(event)).catch(() => undefined); }
@@ -325,6 +330,9 @@ function orderOutcome(row, record) {
     filledQuantity: filled,
     ...(positive(filled) && positive(row.avgPrice) && { averageFillPrice: row.avgPrice }),
     ...(valid(row.updatedTime, /^\d{10,16}$/) && Number.isSafeInteger(Number(row.updatedTime)) && { updatedAt: Number(row.updatedTime) }),
+    ...(positive(filled) || (row.orderStatus === 'Cancelled' && row.cancelType === 'CancelByUser' &&
+      (!row.rejectReason || row.rejectReason === 'EC_NoError')) ? { accepted: true } : {}),
+    ...(!positive(filled) && row.rejectReason === 'EC_PostOnlyWillTakeLiquidity' && { postOnlyRejected: true }),
   };
   if (Object.hasOwn(terminalStatuses, row.orderStatus)) {
     const status = terminalStatuses[row.orderStatus];
@@ -357,7 +365,7 @@ const insufficient = () => ({ status: 'uncertain', reason: 'Bybit account or ord
 /** One explicitly exclusive UTA 2.0 account, used by one runtime process. */
 export async function createBybitBroker({
   environment, agentId, stateDirectory, accountUid, exclusive, requireSubaccount = false, positionMode, slippageBps = 50,
-  apiKey, apiSecret, client, fetchImpl, confirmConnection, now = Date.now, monotonic = () => performance.now(),
+  apiKey, apiSecret, client, fetchImpl, confirmConnection, strategyTracking = false, now = Date.now, monotonic = () => performance.now(),
 } = {}) {
   if (!['testnet', 'mainnet'].includes(environment) || !valid(agentId, UUID) ||
       typeof stateDirectory !== 'string' || !isAbsolute(stateDirectory) || !valid(accountUid, UID) ||
@@ -369,7 +377,9 @@ export async function createBybitBroker({
   }
   const api = client ?? createBybitV5({ environment, apiKey, apiSecret, fetchImpl, now });
   const ledger = await openBrokerLedger({ stateDirectory, identity: [environment, accountUid, agentId].join(':') });
+  const accountFingerprint = sha(`${environment}:${accountUid}`);
   const prefix = 'cz' + sha(agentId).slice(0, 10);
+  const linkFor = (decisionId) => prefix + sha(decisionId).slice(0, 24);
   const ownLink = (link) => valid(link, LINK) && link.startsWith(prefix) && ledger.has(createRef(link));
   let work = Promise.resolve();
   let closed = false;
@@ -434,7 +444,8 @@ export async function createBybitBroker({
     for (const record of records) {
       const resting = record.kind === 'create' && isResting(record.body);
       const listed = resting && orders.find((row) => row.orderLinkId === record.orderLinkId);
-      const outcome = listed ? orderOutcome(listed, record) : await lookup(record);
+      const observed = listed ? orderOutcome(listed, record) : await lookup(record);
+      const outcome = strategyTracking && listed && !exactStrategyTerms(listed, record) ? undefined : observed;
       if (outcome?.terminal && !listed) {
         await rememberRestingOutcome(record, outcome);
         await completeOutcome(record, outcome);
@@ -447,7 +458,9 @@ export async function createBybitBroker({
             ...entry, entrySetup: record.entrySetup, entryPriceDeltaPct: record.entryPriceDeltaPct,
           });
         }
-      } else {
+      } else if (!(strategyTracking && resting && listed && valid(listed.orderId, ID) &&
+        (!record.orderId || record.orderId === listed.orderId) && listed.symbol === record.symbol &&
+        listed.positionIdx === record.body.positionIdx && listed.side === record.body.side && listed.reduceOnly === record.body.reduceOnly)) {
         resolved = false;
       }
     }
@@ -491,15 +504,144 @@ export async function createBybitBroker({
 
   async function completeOutcome(record, outcome) {
     const { body, preparedAt } = record;
+    const receipt = strategyTracking ? strategyReceipt(outcome, record) : undefined;
     if (record.kind === 'create') recordExecutionTiming(record, outcome);
-    if (record.kind !== 'create' || !body || !Number.isSafeInteger(preparedAt)) return ledger.complete(record.ref);
+    if (record.kind !== 'create' || !body || !Number.isSafeInteger(preparedAt)) return ledger.complete(record.ref, undefined, false, receipt);
     if (body.reduceOnly) {
       // The exact resting order size can represent a reduction of a larger position.
       const positionClosed = !isResting(body) && outcome.status === 'filled' && sameDecimal(outcome.filledQuantity, body.qty);
-      return positionClosed ? ledger.complete(record.ref, null) : ledger.complete(record.ref);
+      return ledger.complete(record.ref, positionClosed ? null : undefined, false, receipt);
     }
-    if (!positive(outcome.filledQuantity)) return ledger.complete(record.ref);
-    return ledger.complete(record.ref, entryProof(record, outcome) ?? null);
+    if (!positive(outcome.filledQuantity)) return ledger.complete(record.ref, undefined, false, receipt);
+    return ledger.complete(record.ref, entryProof(record, outcome) ?? null, false, receipt);
+  }
+
+  function strategyReceipt(outcome, record) {
+    const { status, orderId, filledQuantity, averageFillPrice, updatedAt, accepted } = outcome;
+    const decisionId = record?.decisionId ?? (record?.strategyTracked ? record.operationId : undefined);
+    return { status: outcome.postOnlyRejected ? 'rejected' : status, filledQuantity: canonicalDecimal(filledQuantity ?? '0'),
+      ...(orderId && { orderId }), ...(averageFillPrice && { averageFillPrice }),
+      ...(updatedAt && { updatedAt }), ...(accepted !== undefined && { accepted }),
+      ...(decisionId && hasPositionIdx(undefined, record.body?.positionIdx) && {
+        decisionId, symbol: record.symbol, positionIdx: record.body.positionIdx, observedAt: now(),
+      }) };
+  }
+
+  async function completeWithoutFill(ref, status) {
+    await ledger.complete(ref, undefined, false, strategyTracking ? { status, filledQuantity: '0' } : undefined);
+  }
+
+  async function readStrategyEvidence({ config, symbol, sinceMs, checkpoint, knownDecisionIds = [], intents = [] }) {
+    if (config?.environment !== environment || !valid(symbol, SYMBOL) || !Array.isArray(intents) || intents.length > 100 ||
+        !Array.isArray(knownDecisionIds) || knownDecisionIds.length > 512 ||
+        (sinceMs !== undefined && (!Number.isSafeInteger(sinceMs) || sinceMs <= 0))) throw new BybitBrokerError('Invalid recovery scope');
+    await requireCurrentConnection();
+    await verifyAccount();
+    const asOfMs = now();
+    const [positions, orders] = await Promise.all([api.getPositions({ symbol }), api.getOpenOrders({ symbol })]);
+    const mode = positions.some(({ positionIdx }) => positionIdx === 0) ? 'oneWay' : 'hedge';
+    if (!positions.length || positions.length > 2 || (positionMode && positionMode !== mode))
+      throw new BybitBrokerError('Unverified position mode during recovery');
+    const rawPositions = readPositions(positions, mode, agentId, symbol, asOfMs).map((position) => {
+      const { takeProfit, stopLoss, trailingStop } = positions.find((row) => sameScope(row, position));
+      return { ...position, protection: { takeProfit: takeProfit ?? '0', stopLoss: stopLoss ?? '0', trailingStop: trailingStop ?? '0' } };
+    });
+    const open = readOrders(orders, mode, ownLink, agentId, symbol).map((order) => {
+      const row = orders.find(({ orderId }) => orderId === order.orderId);
+      return { ...order, price: row.price, quantity: row.qty, timeInForce: row.timeInForce,
+        filledQuantity: row.cumExecQty, remainingQuantity: row.leavesQty, triggerPrice: row.triggerPrice };
+    });
+    const week = 7 * 86_400_000;
+    const complete = sinceMs === undefined || (sinceMs <= asOfMs && asOfMs - sinceMs <= 4 * week);
+    const executions = new Map();
+    if (complete && sinceMs !== undefined) {
+      for (let from = sinceMs; from <= asOfMs; from += week + 1) {
+        for (const row of await api.getExecutions({ symbol, startTime: from, endTime: Math.min(asOfMs, from + week) })) {
+          if (row.execType === 'Funding' || row.execType === 'Settle') continue;
+          if (row.symbol !== symbol || !valid(row.execId, ID) || !valid(row.orderId, ID) ||
+              !positive(row.execQty) || !positive(row.execPrice) || !Number.isSafeInteger(Number(row.execTime)) ||
+              !['Buy', 'Sell'].includes(row.side)) throw new BybitBrokerError('Unverified Bybit execution');
+          const item = { execId: row.execId, orderId: row.orderId, orderLinkId: row.orderLinkId || undefined,
+            side: row.side, qty: canonicalDecimal(row.execQty), price: canonicalDecimal(row.execPrice), at: Number(row.execTime),
+            ...(hasPositionIdx(mode, row.positionIdx) && { positionIdx: row.positionIdx }) };
+          if (executions.has(item.execId) && JSON.stringify(executions.get(item.execId)) !== JSON.stringify(item))
+            throw new BybitBrokerError('Conflicting Bybit executions');
+          executions.set(item.execId, item);
+        }
+      }
+    }
+    const known = ledger.pending();
+    const outcomes = [];
+    for (const intent of intents) {
+      const { decisionId, action } = intent;
+      if (!valid(decisionId, UUID) || !['open', 'enter', 'take_profit', 'exit', 'cancel'].includes(action))
+        throw new BybitBrokerError('Invalid stored strategy intention');
+      const orderLinkId = action === 'cancel' ? intent.request?.orderLinkId : linkFor(decisionId);
+      const orderId = action === 'cancel' ? intent.request?.orderId : intent.orderId;
+      const ref = action === 'cancel' ? (valid(orderId, ID) ? 'x-' + sha(decisionId + ':' + orderId).slice(0, 32) : undefined)
+        : createRef(orderLinkId);
+      const record = known.find(({ ref: key }) => ref === key);
+      const stored = ref && ledger.receipt(ref);
+      let row, verified;
+      if (record) {
+        row = orders.find((order) => order.orderLinkId === orderLinkId && (!orderId || order.orderId === orderId)) ??
+          await api.getOrder({ symbol, orderLinkId, ...(record.orderId && { orderId: record.orderId }) });
+        verified = row && exactStrategyTerms(row, record) ? orderOutcome(row, record) : undefined;
+      }
+      // The exact limit terms remain visible when an operator amended the exchange row.
+      const amended = Boolean(record && row && !verified);
+      const actual = row && { orderId: row.orderId, orderLinkId: row.orderLinkId, price: row.price, qty: row.qty,
+        side: row.side, timeInForce: row.timeInForce, reduceOnly: row.reduceOnly, positionIdx: row.positionIdx };
+      const terminal = amended && terminalStatuses[row.orderStatus];
+      const externalTerminal = stored?.external ? stored : terminal && valid(row.orderId, ID) &&
+        row.symbol === symbol && row.orderLinkId === orderLinkId && (!record.orderId || record.orderId === row.orderId) &&
+        record.body?.positionIdx === row.positionIdx && valid(row.cumExecQty, decimal) && positive(row.qty) &&
+        decimalUnits(row.cumExecQty) <= decimalUnits(row.qty) ? strategyReceipt({ status: terminal, orderId: row.orderId,
+          filledQuantity: row.cumExecQty, accepted: terminal !== 'rejected' }, record) : undefined;
+      const provedAcceptance = verified?.accepted ?? (verified?.status === 'accepted' ? true : undefined);
+      const receipt = verified ? { ...verified, status: verified.postOnlyRejected ? 'rejected' :
+        verified.status === 'accepted' ? 'working' : verified.status,
+        ...(provedAcceptance !== undefined && { accepted: provedAcceptance }) }
+        : stored ?? { status: ref && !ledger.has(ref) ? 'not_dispatched' : 'unknown', filledQuantity: '0' };
+      const bindingId = receipt.orderId ?? record?.orderId ?? orderId;
+      const fills = action === 'cancel' ? [] : [...executions.values()].filter((fill) =>
+        fill.orderId === bindingId || (orderLinkId && fill.orderLinkId === orderLinkId));
+      if (!amended && !stored?.external && action !== 'cancel' && bindingId && positive(receipt.filledQuantity) &&
+          typeof api.getOrderExecutions === 'function') {
+        const exact = await api.getOrderExecutions({ symbol, orderId: bindingId, orderLinkId });
+        for (const fill of exact) {
+          if (!valid(fill.execId, ID) || !positive(fill.execQty) || !positive(fill.execPrice) ||
+              !Number.isSafeInteger(Number(fill.execTime))) throw new BybitBrokerError('Unverified exact strategy execution');
+          fills.push({ execId: fill.execId, qty: canonicalDecimal(fill.execQty), price: canonicalDecimal(fill.execPrice), at: Number(fill.execTime) });
+        }
+      }
+      outcomes.push({ ...receipt, decisionId, orderLinkId, ...(bindingId && { orderId: bindingId }), amended, executions: fills,
+        ...(externalTerminal && { externalTerminal }), ...(actual && { actual }), ...(amended && { expected: record.body }) });
+    }
+    const ids = new Set([...knownDecisionIds, ...intents.map(({ decisionId }) => decisionId)]);
+    const untracked = known.filter((record) => record.symbol === symbol && !ids.has(record.decisionId ?? record.operationId))
+      .map((record) => ({ symbol, positionIdx: record.body?.positionIdx }));
+    const unmatchedCompleted = ledger.strategyReceipts().filter((item) => item.symbol === symbol &&
+      item.observedAt > (checkpoint ?? 0) && !ids.has(item.decisionId)).map(({ positionIdx }) => ({ symbol, positionIdx }));
+    return { accountFingerprint, asOfMs, complete, positionMode: mode, positions: rawPositions, orders: open, outcomes,
+      untracked, unmatchedCompleted, executions: [...executions.values()].sort((first, second) => first.at - second.at) };
+  }
+
+  async function retireStrategyOrders({ positionIdx, ...request }) {
+    const latest = await readStrategyEvidence(request);
+    const scope = { symbol: request.symbol, positionIdx };
+    if (!hasPositionIdx(latest.positionMode, positionIdx) || [...latest.positions, ...latest.orders].some((row) => sameScope(row, scope)) ||
+        latest.untracked.some((row) => row.positionIdx === undefined || sameScope(row, scope)) || latest.outcomes.some((row) =>
+          !row.externalTerminal && (row.status === 'unknown' || row.status === 'working' || row.status === 'partial')))
+      throw new BybitBrokerError('Manual strategy recovery requires a confirmed clear scope');
+    for (const outcome of latest.outcomes) {
+      if (!outcome.amended || !outcome.externalTerminal) continue;
+      const intent = request.intents.find(({ decisionId }) => decisionId === outcome.decisionId);
+      const ref = intent.action === 'cancel' ? 'x-' + sha(intent.decisionId + ':' + outcome.externalTerminal.orderId).slice(0, 32) :
+        createRef(outcome.orderLinkId);
+      await ledger.complete(ref, undefined, false, { ...outcome.externalTerminal, external: true });
+    }
+    return latest;
   }
 
   function accountAgeIssue(startedAt, label = 'Сверка счёта Bybit') {
@@ -636,7 +778,7 @@ export async function createBybitBroker({
     }
   }
 
-  async function place({ intent, config, decisionId, revision, authorize, report, onTiming }) {
+  async function place({ intent, config, decisionId, revision, authorize, report, onTiming, strategyCheck }) {
     if (typeof report !== 'function') throw new BybitBrokerError('Bybit order reporting callback is required');
     const rejectBeforeSend = (detail, error) => report({ status: 'rejected',
       explanation: ['Cozy не отправил заявку.', detail, safeRequestDiagnostic(error)].filter(Boolean).join(' ') });
@@ -652,9 +794,15 @@ export async function createBybitBroker({
       await rejectBeforeSend('Исходное отклонение цены для входа не прошло проверку.');
       return;
     }
-    const orderLinkId = prefix + sha(decisionId).slice(0, 24);
+    const orderLinkId = linkFor(decisionId);
     const ref = createRef(orderLinkId);
     if (ledger.has(ref)) return;
+    const verifyStrategy = async () => {
+      if (strategyTracking && typeof strategyCheck?.verify !== 'function')
+        throw new BybitBrokerError('Strategy recovery proof is missing');
+      if (strategyCheck && strategyCheck.verify(await readStrategyEvidence({ ...strategyCheck.request, config })) !== true)
+        throw new BybitBrokerError('The strategy position or order changed during reconciliation');
+    };
     const profitExit = intent.action === 'close' && intent.profitExit !== undefined;
     const explicit = intent.limitOrder !== undefined;
     // Independent reads do not need to hold up each other. Check the exact
@@ -704,6 +852,10 @@ export async function createBybitBroker({
     if (intent.action === 'close' && !explicit && !profitExit &&
         account.snapshot.positions.some((position) => sameScope(position, intent))) {
       const scoped = account.snapshot.orders.filter((order) => sameScope(order, intent));
+      if (strategyTracking && scoped.length) {
+        await rejectBeforeSend('Сначала необходимо сверить и снять работающие заявки стратегии.');
+        return;
+      }
       if (!scoped.some((order) => !order.reduceOnly && !account.working.has(order.orderLinkId))) {
         for (const order of scoped.filter((item) => account.working.has(item.orderLinkId))) {
           const outcome = await cancel({ order, operationId: decisionId, config, authorize: () => authorize(account.snapshot) },
@@ -749,6 +901,11 @@ export async function createBybitBroker({
       if (intent.action === 'open' && snapshot.positions.some((item) => sameScope(item, intent))) {
         preflightStep = 'В этом слоте уже есть позиция.';
         throw new BybitBrokerError('Bybit position slot is not flat');
+      }
+
+      if (strategyCheck || strategyTracking) {
+        preflightStep = 'Состояние стратегии изменилось перед отправкой.';
+        await verifyStrategy();
       }
 
       preflightStep = 'Не удалось прочитать котировку стакана Bybit.';
@@ -809,7 +966,7 @@ export async function createBybitBroker({
       if (!sent) throw new BybitBrokerError('Bybit transport did not run final authorization');
     } catch (error) {
       if (!sent) {
-        await ledger.complete(ref);
+        await completeWithoutFill(ref, 'not_dispatched');
         if (error instanceof BybitBrokerError) {
           const detail = profitExitQuote && profitExitDiagnostic(profitExitQuote, { position });
           await rejectBeforeSend([dispatchStep, detail].filter(Boolean).join(' '));
@@ -818,7 +975,7 @@ export async function createBybitBroker({
         throw error;
       }
       if (error?.definitive === true) {
-        await ledger.complete(ref);
+        await completeWithoutFill(ref, 'rejected');
         pendingTiming.delete(ref);
         await reportOrder({ status: 'rejected', orderLinkId,
           explanation: ['Bybit отклонил запрос на выставление заявки.', safeRequestDiagnostic(error)].filter(Boolean).join(' ') });
@@ -854,7 +1011,7 @@ export async function createBybitBroker({
         'Сверка по исходному ID не подтвердила итог. Заявку повторно не отправляем.'].join(' ') });
   }
 
-  async function cancel({ order, operationId, revision, config, authorize }, { restingOnly = false, account } = {}) {
+  async function cancel({ order, operationId, revision, config, authorize, strategyCheck }, { restingOnly = false, account } = {}) {
     if (config?.mode !== 'trade' || config.environment !== environment || !valid(operationId, UUID) ||
         typeof authorize !== 'function' || order?.ownerAgentId !== agentId || typeof order.reduceOnly !== 'boolean' ||
         order.intent !== (order.reduceOnly ? 'exit' : 'entry') || order.open !== true || !valid(order.symbol, SYMBOL) ||
@@ -870,6 +1027,7 @@ export async function createBybitBroker({
       body: { positionIdx: order.positionIdx, ...(restingOnly && { reduceOnly: order.reduceOnly, side: order.side,
         orderType: 'Limit', timeInForce: order.timeInForce, qty: order.quantity, price: order.price }) },
       ...(revision !== undefined && { revision }),
+      ...(strategyCheck && { strategyTracked: true }),
     };
     const normalize = (outcome) => outcome?.terminal && ['cancelled', 'filled'].includes(outcome.status)
       ? { status: outcome.status, filledQuantity: restingOnly ? canonicalDecimal(outcome.filledQuantity) : outcome.filledQuantity,
@@ -877,6 +1035,8 @@ export async function createBybitBroker({
       : { status: 'uncertain' };
     const existing = await lookup(record);
     if (existing?.terminal || ledger.has(record.ref)) return normalize(existing);
+    if (strategyCheck && strategyCheck.verify(await readStrategyEvidence({ ...strategyCheck.request, config })) !== true)
+      return { status: 'uncertain' };
 
     const working = snapshot.orders.find((item) => item.orderId === order.orderId &&
       sameScope(item, order) && item.orderLinkId === order.orderLinkId && item.reduceOnly === order.reduceOnly &&
@@ -898,7 +1058,7 @@ export async function createBybitBroker({
       if (!sent) throw new BybitBrokerError('Bybit transport did not run final authorization');
     } catch (error) {
       if (!sent) {
-        await ledger.complete(record.ref);
+        await completeWithoutFill(record.ref, 'not_dispatched');
         return { status: 'uncertain' };
       }
       definitivelyRejected = error?.definitive === true;
@@ -914,12 +1074,23 @@ export async function createBybitBroker({
       }
       await rememberRestingOutcome(record, after);
     }
-    if (after?.terminal || definitivelyRejected) await ledger.complete(record.ref);
+    if (after?.terminal) await completeOutcome(record, after);
+    else if (definitivelyRejected) await completeWithoutFill(record.ref, 'rejected');
     return normalize(after);
   }
 
   async function summarize(operation, config, authorize) {
-    const { snapshot } = await readAccount(config);
+    let snapshot;
+    if (strategyTracking && operation.type !== 'handback') {
+      if (config?.environment !== environment) return insufficient();
+      try {
+        await verifyAccount();
+        const [rawPositions, rawOrders] = await Promise.all([api.getPositions(), api.getOpenOrders()]);
+        snapshot = { ready: rawPositions.length <= maxOperationRows && rawOrders.length <= maxOperationRows,
+          positions: readPositions(rawPositions, positionMode, agentId, undefined, now()),
+          orders: readOrders(rawOrders, positionMode, ownLink, agentId) };
+      } catch { return insufficient(); }
+    } else ({ snapshot } = await readAccount(config));
     if (!snapshot.ready) return insufficient();
     const scope = operation.scope;
     if (operation.type !== 'stop' && (!valid(scope?.symbol, SYMBOL) || !hasPositionIdx(positionMode, scope.positionIdx))) {
@@ -935,6 +1106,22 @@ export async function createBybitBroker({
 
   return {
     environment,
+    accountFingerprint,
+    strategyEvidence: (request) => enqueue(() => readStrategyEvidence(request)),
+    retireStrategyOrders: (request) => enqueue(() => retireStrategyOrders(request)),
+    strategyLimitTerms: ({ config, symbol, side, price, quantity }) => enqueue(async () => {
+      if (config?.environment !== environment || !valid(symbol, SYMBOL) || !['Buy', 'Sell'].includes(side)) return undefined;
+      const instrument = await api.getInstrument(symbol);
+      const formatted = (value) => typeof value === 'number' && Number.isFinite(value) && value > 0 && value <= 1e12 ?
+        (String(value).includes('e') ? value.toFixed(18) : String(value)) : value;
+      const p = formatted(price), q = formatted(quantity), tick = instrument?.priceFilter?.tickSize, step = instrument?.lotSizeFilter?.qtyStep;
+      if (![p, q, tick, step].every(positive)) return undefined;
+      const width = decimalUnits(tick), target = decimalUnits(p), amount = decimalUnits(canonicalDecimal(q));
+      if (!width || !amount || amount % decimalUnits(step)) return undefined;
+      // Round maker prices away from the opposite side of the book.
+      const ticks = side === 'Buy' ? target / width : (target + width - 1n) / width;
+      return ticks > 0n ? { price: fromDecimalUnits(ticks * width), quantity: fromDecimalUnits(amount), timeInForce: 'PostOnly' } : undefined;
+    }),
     setExecutionSettings,
     verifyAccount: () => enqueue(verifyAccount),
     snapshot: ({ config, report }) => enqueue(async () => {

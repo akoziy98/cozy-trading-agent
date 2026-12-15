@@ -163,10 +163,10 @@ function historyRows(data, request) {
   return { candles, gaps };
 }
 
-async function closedCandles(fetchImpl, base, frameAsOfMs, args, parentSignal) {
+async function closedCandles(fetchImpl, base, frameAsOfMs, args, parentSignal, beforeMs) {
   const { screener, symbol, timeframe, limit } = args;
   const step = candleDurations[timeframe];
-  const endMs = Math.floor(frameAsOfMs / step) * step;
+  const endMs = beforeMs ?? Math.floor(frameAsOfMs / step) * step;
   const startMs = endMs - limit * step;
   if (!timestamp(startMs)) return { status: 'unavailable', reason: 'invalid-history-window' };
   const bounds = { screener, symbol, timeframe, startMs, endMs, frameAsOfMs };
@@ -203,6 +203,14 @@ async function closedCandles(fetchImpl, base, frameAsOfMs, args, parentSignal) {
   }
   return { status: 'unavailable', ...bounds, complete: false,
     reason: parentSignal?.aborted ? 'cancelled' : timeout.aborted ? 'timeout' : 'invalid-history' };
+}
+
+export function readCozyClosedCandles({ origin, fetchImpl = fetch, frameAsOfMs, beforeMs, symbol, timeframe, limit, screener, signal }) {
+  const step = candleDurations[timeframe];
+  if (!step || !timestamp(frameAsOfMs) || !timestamp(beforeMs) || beforeMs % step || beforeMs > frameAsOfMs ||
+      !Number.isSafeInteger(limit) || limit < 1 || limit > maxCandles || !symbolPattern.test(symbol))
+    return Promise.resolve({ status: 'unavailable', complete: false });
+  return closedCandles(fetchImpl, readCozyOrigin(origin), frameAsOfMs, { screener, symbol, timeframe, limit }, signal, beforeMs);
 }
 
 export function createCozyMarketTools({ origin, frameAsOfMs, scopes, fetchImpl = fetch, onReadMetrics } = {}) {

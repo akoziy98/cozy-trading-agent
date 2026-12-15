@@ -3,6 +3,7 @@ import { isAbsolute, join, resolve } from 'node:path';
 import { setTimeout as sleepFor } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
+import { stat } from 'node:fs/promises';
 import { readContextBody } from './agent-market-context.mjs';
 import { isCozyProfileToken, isCozyScopedToken, readCozyOrigin } from './cozy-credentials.mjs';
 import { CozyRateLimitError, readCozyRateLimit, retryDelay } from './cozy-rate-limit.mjs';
@@ -10,10 +11,18 @@ import { openState, uuid } from './state.mjs';
 import { readPositionRiskLimits } from './decisions/position-risk.mjs';
 import { readExecutionSettings } from './execution-settings.mjs';
 import { createStrategyPineReader } from '../pine-local/strategy-pine.mjs';
+import { createBlock58Runtime, readBlock58Policy } from './block58-runtime.mjs';
 
 export class RuntimeLaunchError extends Error {}
 
 export function readRuntimeArguments(args) {
+  if (args.length === 1 && args[0] === '--recover-stop') return { recoverStop: true };
+  if (args.includes('--disable-strategy-state')) {
+    const remaining = args.filter((arg) => arg !== '--disable-strategy-state');
+    if (args.length !== 3 || remaining[0] !== '--strategy-plan' || !isAbsolute(remaining[1] ?? ''))
+      throw new RuntimeLaunchError('Use --disable-strategy-state with the current absolute --strategy-plan path.');
+    return { ...readRuntimeArguments(remaining), disableStrategyState: true };
+  }
   const dynamicsCount = args.filter((arg) => arg === '--dynamics-rules').length;
   const flatCount = args.filter((arg) => arg === '--require-flat').length;
   const dynamicsRules = dynamicsCount > 0;
@@ -190,7 +199,7 @@ function readBybitConnection(value) {
 export async function prepareRuntimeLaunch(env = process.env, {
   fetchImpl = fetch, openStore = openState, loadAdapter = loadLocalAdapter, loadBroker = loadLocalBroker, sleep = sleepFor,
   connectionCheck = false, dynamicsRules = false, requireFlat = false, decisionOptions, loadDynamicsAdapter = loadLocalDynamicsAdapter,
-  openStrategyPine = createStrategyPineReader, strategyPlanPath, loadPreparation = loadLocalPreparation,
+  openStrategyPine = createStrategyPineReader, strategyPlanPath, loadPreparation = loadLocalPreparation, disableStrategyState = false,
 } = {}) {
   const { COZY_AGENT_ID: selectedAgentId, COZY_MCP_TOKEN: profileToken, COZY_AGENT_TOKEN: legacyToken,
     COZY_RUNTIME_ADAPTER: adapterPath, COZY_RUNTIME_STATE_DIR: statePath } = env;
@@ -255,13 +264,25 @@ export async function prepareRuntimeLaunch(env = process.env, {
     }
   }
 
-  let store, adapter, broker, strategyPine;
+  let store, adapter, broker, strategyPine, strategyStore;
   try {
     const stateDirectory = statePath ? resolve(statePath) : join(homedir(), '.config/cozy/runtimes', agentId);
     store = await openStore(stateDirectory, agentId);
+    const stateful = strategyPreparation?.strategyState?.kind === 'block58';
+    if (store.strategyBinding?.kind && store.strategyBinding.disabled !== true && !stateful && !connectionCheck)
+      throw new RuntimeLaunchError('This agent has persistent strategy state. Launch it with its stateful Block 58 plan.');
+    if (disableStrategyState && (!stateful || !store.strategyBinding || store.strategyBinding.disabled === true))
+      throw new RuntimeLaunchError('Disabling state requires the active Block 58 state and its current prepared plan.');
+    if (stateful && (!strategyPreparation.metrics.includes('current_price') || !readBlock58Policy(agent.active.config) ||
+      typeof store.saveStrategyBinding !== 'function')) {
+      throw new RuntimeLaunchError('Block 58 needs one ETHUSDT 5m Bybit screener, its Pine indicator and its numeric trade parameters.');
+    }
+    if (stateful && store.strategyBinding && !(await stat(join(stateDirectory, 'bybit-broker-ledger.json')).catch(() => undefined))?.isFile())
+      throw new RuntimeLaunchError('The existing Bybit ledger is missing. Restore and reconcile the agent state before trading.');
     const defaultPath = target?.mode === 'trade' && !connectionCheck ? liveAdapter : waitAdapter;
     const readStrategyPine = (...args) => strategyPine?.(...args);
     readStrategyPine.isCurrent = (...args) => strategyPine?.isCurrent(...args) === true;
+    readStrategyPine.fingerprint = (...args) => strategyPine?.fingerprint?.(...args);
     readStrategyPine.clear = () => strategyPine?.clear();
     readStrategyPine.close = () => strategyPine?.close();
     const localConfig = { agentId, stateDirectory };
@@ -327,6 +348,7 @@ export async function prepareRuntimeLaunch(env = process.env, {
         };
         try {
           broker = await loadBroker(defaultBroker, { agentId, stateDirectory, connection, confirmConnection,
+            ...(stateful && { strategyTracking: true }),
             ...(connectionCheck && { connectionCheck: true }) });
         } catch (error) {
           if (error?.code === 'accountInUse') throw new RuntimeLaunchError(accountInUse);
@@ -334,6 +356,45 @@ export async function prepareRuntimeLaunch(env = process.env, {
         }
         requireTradeSetup(accepted, broker);
         if (executionSettings) broker.setExecutionSettings?.(executionSettings);
+        let recovery;
+        if (stateful) {
+          const evidence = await broker.strategyEvidence?.({ config: agent.active.config, symbol: 'ETHUSDT' });
+          if (!evidence || evidence.accountFingerprint !== broker.accountFingerprint ||
+              !['oneWay', 'hedge'].includes(evidence.positionMode))
+            throw new RuntimeLaunchError('Could not verify the account and position mode for strategy recovery.');
+          const identity = { cozyOrigin: apiOrigin, agentId, accountFingerprint: evidence.accountFingerprint,
+            environment: accepted.environment, positionMode: evidence.positionMode };
+          const binding = { kind: 'block58', ...identity };
+          const { storeId: expectedStoreId, disabled, ...existing } = store.strategyBinding ?? {};
+          if (store.strategyBinding && !isDeepStrictEqual(existing, binding))
+            throw new RuntimeLaunchError('The Bybit account or position mode changed. Recover the previous strategy state first.');
+          try {
+            const [{ openStrategyState }, { block58Observation, decideBlock58 }] = await Promise.all([
+              import('./strategy-state.mjs'), import('./block58-strategy.mjs'),
+            ]);
+            strategyStore = await openStrategyState({ runtimeDir: stateDirectory, identity, allowInitialize: !store.strategyBinding, expectedStoreId });
+            if (!store.strategyBinding) await store.saveStrategyBinding({ ...binding, storeId: strategyStore.storeId });
+            if (disabled === true) {
+              for (const scope of strategyStore.listScopes()) {
+                strategyStore.applyEvents(scope, [{ type: 'recovered', at: evidence.asOfMs, newBaseline: true }]);
+              }
+              await store.saveStrategyBinding({ ...binding, storeId: strategyStore.storeId });
+            }
+            recovery = createBlock58Runtime({ agentId, broker, store: strategyStore, plan: strategyPreparation, getPine: readStrategyPine,
+              origin: apiOrigin, fetchImpl, mode: evidence.positionMode, block58Observation, decideBlock58 });
+          } catch {
+            throw new RuntimeLaunchError('The local SQLite strategy state cannot be opened. Restore it and reconcile before trading.');
+          }
+          if (disableStrategyState) {
+            if (!await recovery.verifyDisable(agent.active.config))
+              throw new RuntimeLaunchError('Resolve manual holds and verify all strategy slots without positions or working orders before disabling.');
+            await store.saveStrategyBinding({ ...binding, storeId: strategyStore.storeId, disabled: true });
+            return { apiOrigin, agentId, token, store, disabledStrategyState: true, adapter: { broker, close: async () => {
+              strategyStore.close();
+              await Promise.allSettled([adapter?.close?.(), strategyPine?.close?.()]);
+            } } };
+          }
+        }
         if (requireFlat) {
           let account;
           try { account = await broker.snapshot({ config: claim.agent.active.config }); } catch { /* Use the safe startup diagnostic below. */ }
@@ -358,6 +419,7 @@ export async function prepareRuntimeLaunch(env = process.env, {
             throw new RuntimeLaunchError('The trading runtime needs explicit account-rule exit validation.');
           }
           adapter = { decide: decisionAdapter.decide.bind(decisionAdapter), broker, enforceRisk: true,
+            ...(recovery && { recovery }),
             ...(builtinTrading && { strategyPine: true }),
             ...(dynamicsRules && { fullScreener: true }),
             ...(accountRuleExits && { accountRuleExits: true,
@@ -376,6 +438,7 @@ export async function prepareRuntimeLaunch(env = process.env, {
       ...(requireFlat && { flatStartVerified: true }),
       ...(dynamicsRules && { dynamicsRules: true, dynamicsRuleRevision: target.revision }) };
   } catch (error) {
+    try { await strategyStore?.close(); } catch { /* Preserve the original launch diagnostic. */ }
     try { await (broker ?? adapter?.broker)?.close?.(); } catch { /* Do not expose a third-party error. */ }
     try { await adapter?.close?.(); } catch { /* Do not expose a third-party error. */ }
     try { await strategyPine?.close?.(); } catch { /* Preserve the original launch diagnostic. */ }

@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
-import { mkdir, open, readFile, rename, rm } from 'node:fs/promises';
+import { mkdir, open, readFile, rename } from 'node:fs/promises';
 import { join } from 'node:path';
+import { acquireRecoverableLock } from './recoverable-lock.mjs';
 
 export const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
@@ -8,7 +9,7 @@ export async function openState(directory, agentId) {
   if (!uuid.test(agentId)) throw new Error('Cozy agent ID must be a UUID');
   await mkdir(directory, { recursive: true, mode: 0o700 });
   const lockPath = join(directory, 'runtime.lock');
-  const lock = await open(lockPath, 'wx', 0o600);
+  const release = await acquireRecoverableLock(lockPath);
   let closed = false;
 
   async function read(name) {
@@ -42,8 +43,7 @@ export async function openState(directory, agentId) {
   async function close() {
     if (closed) return;
     closed = true;
-    await lock.close();
-    await rm(lockPath, { force: true });
+    await release();
   }
 
   function operationKey(id) {
@@ -52,18 +52,20 @@ export async function openState(directory, agentId) {
   }
 
   try {
-    await lock.writeFile(`${process.pid}\n`);
     const identity = await read('identity') ?? { agentId, runId: randomUUID() };
     if (identity.agentId !== agentId || !uuid.test(identity.runId)) throw new Error('Runtime state belongs to another agent');
     const stop = await read('stop');
+    const strategyBinding = await read('strategy-binding');
     if (stop && !Number.isInteger(stop.version)) throw new Error('Invalid stop marker');
     await write('identity', identity);
     return {
       runId: identity.runId,
       stop,
+      strategyBinding,
       load: (id) => read(operationKey(id)),
       save: (id, value) => write(operationKey(id), value),
       saveStop: (version) => write('stop', { version }),
+      saveStrategyBinding: (binding) => write('strategy-binding', binding),
       close,
     };
   } catch (error) {

@@ -94,6 +94,93 @@ async function seedResting(h, { reduceOnly = false, acknowledged = true, timeInF
   return body;
 }
 
+test('strategy recovery reports external amendments without treating them as authenticated original terms', async (t) => {
+  const h = await setup(t, { getExecutions: async () => [] });
+  const original = await seedResting(h);
+  const live = { ...orderFrom(original, 'New', '0'), price: '9.4', leavesQty: '2', leavesValue: '18.8' };
+  h.client.getOpenOrders = async () => [live];
+  h.client.getOrder = async () => live;
+  const broker = await h.make({ strategyTracking: true });
+  const evidence = await broker.strategyEvidence({ config, symbol: 'BTCUSDT', sinceMs: 1699999998000,
+    intents: [{ decisionId, action: 'open' }] });
+  assert.equal(evidence.positionMode, 'hedge');
+  assert.equal(evidence.orders[0].price, '9.4');
+  assert.equal(evidence.outcomes[0].amended, true);
+  assert.equal(evidence.outcomes[0].status, 'unknown');
+  const snapshot = await broker.snapshot({ config });
+  assert.equal(snapshot.ready, true);
+  assert.equal(snapshot.orders[0].remainingNotionalUsdt, '18.8');
+  assert.equal(h.events.length, 0);
+});
+
+test('stateful terminal IOC and missing dispatch evidence survive broker restart', async (t) => {
+  const h = await setup(t, { getExecutions: async () => [] });
+  const first = await h.make({ strategyTracking: true });
+  await h.write(first, { strategyCheck: { request: { symbol: 'BTCUSDT' }, verify: ({ positions }) => positions.length === 0 } });
+  await first.close();
+  const restarted = await h.make({ strategyTracking: true });
+  const evidence = await restarted.strategyEvidence({ config, symbol: 'BTCUSDT', sinceMs: 1699999998000,
+    intents: [{ decisionId, action: 'open' }, { decisionId: secondId, action: 'open' }] });
+  assert.deepEqual(evidence.outcomes.map(({ decisionId, status }) => [decisionId, status]),
+    [[decisionId, 'filled'], [secondId, 'not_dispatched']]);
+  assert.equal(h.events.filter((event) => event[0] === 'write').length, 1);
+});
+
+test('a manually amended order is retired only after exact terminal evidence and a flat scope', async (t) => {
+  const h = await setup(t, { getExecutions: async () => [] });
+  const original = await seedResting(h);
+  let live = { ...orderFrom(original, 'New', '0'), price: '9.4', leavesQty: '2', leavesValue: '18.8' };
+  h.client.getOpenOrders = async () => live.orderStatus === 'New' ? [live] : [];
+  h.client.getOrder = async () => live;
+  const broker = await h.make({ strategyTracking: true });
+  const request = { config, symbol: 'BTCUSDT', positionIdx: 1, intents: [{ decisionId, action: 'enter' }] };
+  await assert.rejects(broker.retireStrategyOrders(request));
+  live = { ...live, orderStatus: 'Cancelled', leavesQty: '0' };
+  const { outcomes } = await broker.strategyEvidence(request);
+  assert.equal(outcomes[0].externalTerminal.status, 'cancelled');
+  await broker.retireStrategyOrders(request);
+  const settled = await broker.strategyEvidence(request);
+  assert.equal(settled.outcomes[0].externalTerminal.status, 'cancelled');
+  assert.equal((await broker.snapshot({ config })).ready, true);
+  assert.equal(h.events.length, 0);
+});
+
+test('operator cancellation does not look like a lost strategy decision after restart', async (t) => {
+  const h = await setup(t, { getExecutions: async () => [] });
+  const original = await seedResting(h);
+  let live = { ...orderFrom(original, 'New', '0'), leavesQty: '2', leavesValue: '19.0' };
+  h.client.getOpenOrders = async () => live.orderStatus === 'New' ? [live] : [];
+  h.client.getOrder = async () => live;
+  h.client.cancelOrder = async (_body, authorize) => {
+    authorize();
+    live = { ...live, orderStatus: 'Cancelled', leavesQty: '0', cancelType: 'CancelByUser' };
+    return { orderId: live.orderId, orderLinkId: live.orderLinkId };
+  };
+  const broker = await h.make({ strategyTracking: true });
+  const { orders } = await broker.snapshot({ config });
+  assert.equal((await broker.cancelEntry({ order: orders[0], operationId, config, authorize() {} })).status, 'cancelled');
+  await broker.close();
+  const restarted = await h.make({ strategyTracking: true });
+  await restarted.snapshot({ config });
+  const evidence = await restarted.strategyEvidence({ config, symbol: 'BTCUSDT', checkpoint: 1699999998000,
+    intents: [{ decisionId, action: 'enter' }] });
+  assert.equal(evidence.outcomes[0].status, 'cancelled');
+  assert.deepEqual(evidence.unmatchedCompleted, []);
+});
+
+test('a manual position stop found at the final scope read blocks the stateful close', async (t) => {
+  let exactReads = 0;
+  const h = await setup(t, {
+    getPositions: async ({ symbol } = {}) => [{ ...position, stopLoss: symbol && ++exactReads > 1 ? '9' : '0' }],
+    getExecutions: async () => [],
+  });
+  const broker = await h.make({ strategyTracking: true });
+  await h.write(broker, { intent: { ...intent, action: 'close', reduceOnly: true },
+    strategyCheck: { request: { symbol: intent.symbol }, verify: ({ positions }) => positions[0].protection.stopLoss === '0' } });
+  assert.equal(exactReads, 2);
+  assert.equal(h.events.some((event) => event[0] === 'write'), false);
+});
+
 test('a live resting entry is reserved after restart and its partial fill retains the entry setup', async (t) => {
   const h = await setup(t);
   const body = await seedResting(h, { revision: 3 });

@@ -22,7 +22,7 @@ const SYMBOL = /^[A-Z0-9]{1,32}USDT$/;
 const ORDER_ID = /^[A-Za-z0-9_-]+$/;
 const SUBMIT_ACTIONS = ['open', 'reduce', 'close'];
 const ACTIONS = ['wait', 'hold', ...SUBMIT_ACTIONS, 'cancel'];
-const OPERATIONS = ['preview', 'cancelEntries', 'stop', 'takeover', 'handback'];
+const OPERATIONS = ['preview', 'cancelEntries', 'stop', 'takeover', 'handback', 'resolveRecovery'];
 const TRADE_STATUSES = ['accepted', 'partial', 'filled', 'uncertain', 'rejected', 'cancelled'];
 const SOURCE_AGE_MS = { prices: 5_000, price_window: 5_000, frequency_feature: 5_000, liquidations: 60_000, balance: 60_000 };
 const tradeAuthorizationPayload = z.object({
@@ -386,13 +386,13 @@ export class AgentRuntime {
       this.#nextRisk = now + RISK_POLL_MS;
       void this.superviseRisk();
     }
-    if (windowOpen && this.#adapter.liveDecisions && now >= Math.max(this.#nextSample, this.#marketRetryUntil) &&
+    if (!this.#adapter.recovery && windowOpen && this.#adapter.liveDecisions && now >= Math.max(this.#nextSample, this.#marketRetryUntil) &&
         this.#control?.revision && !this.#stopped() && now < this.#pollDeadline) {
       this.#nextSample = now + this.#decisionInterval;
       void this.#sampleMarket(this.#control.revision).catch(() => this.#log('Cozy market sample unavailable'));
     }
     const canCheckAccount = this.#canCheckAccount();
-    if (windowOpen && now >= this.#nextDecision && (canCheckAccount || now >= this.#marketRetryUntil) &&
+    if (!this.#adapter.recovery && windowOpen && now >= this.#nextDecision && (canCheckAccount || now >= this.#marketRetryUntil) &&
         this.#control?.revision && now < this.#pollDeadline) {
       this.#nextDecision = now + this.#decisionInterval;
       void this.cycle();
@@ -427,7 +427,7 @@ export class AgentRuntime {
     try {
       try { await this.#adapter.close?.(); } finally { await this.#adapter.broker?.close?.(); }
     } finally {
-      await this.#store.close();
+      try { await this.#adapter.recovery?.close?.(); } finally { await this.#store.close(); }
     }
   }
 
@@ -575,7 +575,7 @@ export class AgentRuntime {
     }
     if (!Array.isArray(operations) || !Array.isArray(manualScopes) || manualScopes.some((scope) => !hasScope(scope)) ||
         operations.some(({ id, type, status, scope }) => !uuid.test(id) || !OPERATIONS.includes(type) ||
-          !['pending', 'acknowledged', 'uncertain'].includes(status) || (['takeover', 'handback'].includes(type) && !hasScope(scope))))
+          !['pending', 'acknowledged', 'uncertain'].includes(status) || (['takeover', 'handback', 'resolveRecovery'].includes(type) && !hasScope(scope))))
       throw new Error('Invalid operation poll');
     this.#operations = operations;
     this.#operationQueue = operations;
@@ -586,6 +586,7 @@ export class AgentRuntime {
   }
 
   cycle() {
+    if (this.#adapter.recovery) return this.superviseRisk();
     const canCheckAccount = this.#canCheckAccount();
     if (this.#closed || !this.#entryWindowOpen() || this.#decisionTask || this.#operationTask ||
         !this.#control?.revision || (!canCheckAccount && this.#now() < this.#marketRetryUntil)) return;
@@ -616,6 +617,8 @@ export class AgentRuntime {
     if (this.#operationTask || this.#manualScopes.some((scope) => sameScope(scope, intent)) ||
         this.#operations.some(({ type, scope }) => (type !== 'preview' && intent.action === 'open') || sameScope(scope, intent)))
       throw new TradeBlocked('entryPaused', 'Ручное управление или операция пользователя временно блокирует действие агента.');
+    if (this.#adapter.recovery && !this.#adapter.recovery.canWrite(intent))
+      throw new TradeBlocked('accountUncertain', 'Требуется сверка состояния стратегии для этого слота.');
     if (intent.action === 'open' && (!this.#entryWindowOpen() || !this.#control.command.enabled || this.#control.globalPause.paused || this.#now() >= this.#leaseDeadline))
       throw new TradeBlocked('entryPaused', 'Новые входы на паузе или срок разрешения на вход истёк.');
   }
@@ -627,7 +630,8 @@ export class AgentRuntime {
   }
 
   #assess(config, account) {
-    return assessPositionRisk({ config, account, agentId: this.#agentId, nowMs: this.#wallNow(), manualScopes: this.#manualScopes });
+    const manualScopes = this.#adapter.recovery?.withHolds?.(this.#manualScopes, account) ?? this.#manualScopes;
+    return assessPositionRisk({ config, account, agentId: this.#agentId, nowMs: this.#wallNow(), manualScopes });
   }
 
   superviseRisk() {
@@ -680,12 +684,23 @@ export class AgentRuntime {
       this.#riskState = undefined;
       return;
     }
+    const recovery = this.#adapter.recovery;
+    const commandVersion = this.#control.command.version;
+    const authority = this.#controlAuthority;
+    const valid = () => this.#canTrade(revision) && !this.#operationTask && this.#control.command.version === commandVersion &&
+      this.#controlAuthority === authority;
+    if (recovery) {
+      await this.#retryRecoveryClearances(config, valid);
+      if (!valid() || !await recovery.reconcile({ control: { runId: this.#store.runId, revision, commandVersion }, config,
+        manualScopes: this.#manualScopes, valid, publish: (data) => this.#request('/recovery', data) })) return;
+    }
     const observedAt = this.#now();
     const accountAsOfMs = this.#wallNow();
     const account = await this.#snapshot(revision, config);
     if (!this.#canTrade(revision)) return;
     const assessment = this.#assess(config, account);
     this.#riskState = { revision, observedAt, accountAsOfMs, account, ...assessment };
+    if (recovery) return this.#runRecoveredStrategy(revision, config, account, assessment, valid);
     if (!assessment.exits.length) return this.#withdrawRestingEntry(revision, config, account);
     this.#decisionTask?.controller?.abort();
     // Let operator interventions take precedence for the same scope. The next
@@ -719,6 +734,110 @@ export class AgentRuntime {
     } catch (error) { await recorded; await this.#recordTradeFailure(revision, id, symbol, error); }
     finally { await recorded; }
     await this.#withdrawRestingEntry(revision, config, account, intent);
+  }
+
+  async #retryRecoveryClearances(config, valid) {
+    const recovery = this.#adapter.recovery;
+    for (const { scope, ...payload } of recovery.pendingClearances?.() ?? []) {
+      if (!valid()) return;
+      if (payload.revision !== this.#control.revision || payload.commandVersion !== this.#control.command.version) continue;
+      try {
+        const proof = await recovery.proveClear(config, scope);
+        if (!valid() || !proof.complete || proof.unresolved || !proof.flat || proof.workingOrders) continue;
+        const result = await this.#request(`/operations/${payload.operationId}/result`, {
+          runId: this.#store.runId, status: 'completed', result: { orders: [], positions: [] },
+        });
+        if (valid() && result?.operation?.id === payload.operationId && result.operation.status === 'completed' &&
+            await recovery.clear(scope, payload, config, valid)) this.#refreshRecoveryControls();
+      } catch { /* An unresolved acknowledgement remains durable for the next recovery. */ }
+    }
+  }
+
+  #refreshRecoveryControls() {
+    // A completed handback can remove a remote manual scope. Wait for a new
+    // control snapshot before classifying it from the previously polled list.
+    this.#pollDeadline = 0;
+    this.#nextPoll = 0;
+    this.#nextHeartbeat = 0;
+  }
+
+  async #runRecoveredStrategy(revision, config, account, assessment, valid) {
+    if (!valid()) return;
+    const recovery = this.#adapter.recovery;
+    const broker = this.#adapter.broker;
+    const entriesAllowed = () => this.#entryWindowOpen() && this.#control.command.enabled && !this.#control.globalPause.paused &&
+      this.#now() < this.#leaseDeadline && assessment.canOpen && !assessment.exits.length;
+    const signal = AbortSignal.timeout(12_000);
+    let context = { config, revision }, sourceAllowed = () => false;
+    const checkedAt = this.#now();
+    if (checkedAt >= this.#nextDecision && this.#now() >= this.#marketRetryUntil) {
+      this.#nextDecision = checkedAt + this.#decisionInterval;
+      try {
+        const fresh = await this.#request('/context');
+        if (fresh.agentId === this.#agentId && fresh.revision === revision) {
+          const [source] = marketScopes(fresh);
+          context = fresh;
+          sourceAllowed = () => freshRows(source.market, this.#now() - checkedAt)
+            .some((row) => row.symbol === 'ETHUSDT' && row.metrics.current_price > 0);
+        }
+      } catch { /* Account supervision still runs when the screener is down. */ }
+    }
+    const plan = await recovery.decide({ config, revision, context, entriesAllowed: entriesAllowed(), sourceAllowed: sourceAllowed(),
+      now: this.#wallNow, valid, signal, riskExit: assessment.exits[0],
+      symbolOccupied: [...(account.positions ?? []), ...(account.orders ?? [])].some(({ symbol }) => symbol === 'ETHUSDT'),
+      withdrawEntries: !this.#entryWindowOpen() || !this.#control.command.enabled || this.#control.globalPause.paused });
+    if (!plan || !valid() || signal.aborted) return;
+    const { scope, proposal, verifyPine } = plan;
+    const { request } = proposal;
+    const action = { enter: 'open', take_profit: 'close', exit: 'close', cancel: 'cancel' }[proposal.action];
+    const usesLimit = proposal.action === 'enter' || proposal.action === 'take_profit';
+    if (!action || !hasScope(scope) || !recovery.canWrite(scope)) return;
+    const strategyCheck = recovery.checkFor(scope);
+    if (!strategyCheck || (usesLimit && !allowsRestingLimits(config))) return;
+    const verify = () => {
+      if (!valid() || signal.aborted || (action === 'open' && (!entriesAllowed() || !sourceAllowed() || verifyPine?.() !== true)))
+        throw new TradeBlocked('tradeNotAuthorized', 'Данные или допуск для решения Блока 58 больше не действуют.');
+      this.#assertLiveWrite(revision, { ...scope, action });
+    };
+    try { verify(); } catch { return; }
+    let limitOrder;
+    if (usesLimit) {
+      limitOrder = await broker.strategyLimitTerms?.({ config, symbol: scope.symbol, side: request.side,
+        price: request.price, quantity: request.quantity });
+      if (!limitOrder || !valid()) return;
+    }
+    const stored = recovery.stage(scope, proposal);
+    if (stored?.staged !== true) return;
+    const id = stored?.decisionId;
+    if (!uuid.test(id ?? '')) throw new Error('Invalid durable strategy decision');
+    const { symbol, positionIdx } = scope;
+    let note;
+    try {
+      verify();
+      note = this.#journal(revision, { id, kind: 'decision', status: action === 'cancel' ? 'hold' : action,
+        symbol, reason: 'strategy', explanation: `Блок 58 · ${proposal.cause ?? proposal.action}` });
+      if (action === 'cancel') {
+        const orders = account?.orders?.filter((row) => sameScope(row, scope) && row.orderId === request.orderId &&
+          row.orderLinkId === request.orderLinkId && isOwnedResting(row, this.#agentId));
+        if (orders?.length !== 1) throw new TradeBlocked('accountUncertain');
+        const outcome = await broker.cancelOrder({ order: orders[0], operationId: id, config, revision, authorize: verify, strategyCheck });
+        await note;
+        return await this.#reportImmediateTrade(revision, id, symbol, { ...outcome, orderId: request.orderId, orderLinkId: request.orderLinkId });
+      }
+      const intent = { action, symbol, positionIdx, ...(limitOrder && { limitOrder }), ...(action === 'open' ?
+        { side: request.side, notionalUsdt: config.limits.entryNotionalUsdt } : { reduceOnly: true }) };
+      authorizeAccount(account, config, intent, this.#agentId, undefined, true);
+      await broker.submit({ intent, decisionId: id, revision, config, strategyCheck,
+        authorize: (current, planned) => {
+          verify();
+          authorizeAccount(current, config, intent, this.#agentId, planned);
+          const updated = this.#assess(config, current);
+          if (action === 'open' && !updated.canOpen) throw new TradeBlocked('riskDataUnavailable');
+          if (action === 'close' && proposal.cause === 'risk' && !updated.exits.some((row) => sameScope(row, scope)))
+            throw new TradeBlocked('riskDataUnavailable');
+        },
+        report: async (result) => { await note; await this.#reportImmediateTrade(revision, id, symbol, result); } });
+    } catch (error) { await note; await this.#recordTradeFailure(revision, id, symbol, error); }
   }
 
   async #exactMarket(revision, source, symbol) {
@@ -1140,6 +1259,8 @@ export class AgentRuntime {
 
   async #processOperation(operation, authority) {
     const { id, status, type } = operation;
+    if (type === 'resolveRecovery' || (type === 'handback' && operation.findingId))
+      return this.#processRecoveryOperation(operation, authority);
     const preview = type === 'preview';
     const path = `/operations/${id}/result`;
     let record = await this.#store.load(id);
@@ -1178,6 +1299,42 @@ export class AgentRuntime {
       await this.#store.save(id, record);
     }
     await this.#request(path, { runId: this.#store.runId, status: record.status, result: record.result });
+  }
+
+  async #processRecoveryOperation(operation, authority) {
+    const { id, scope, status, findingId, findingVersion } = operation;
+    const recovery = this.#adapter.recovery;
+    const path = `/operations/${id}/result`;
+    const send = (payload) => this.#request(path, { runId: this.#store.runId, ...payload });
+    if (status === 'pending') {
+      const { operation: accepted } = await send({ status: 'acknowledged' });
+      if (accepted?.id !== id || accepted.status !== 'acknowledged') return;
+    }
+    const slot = recovery?.getSlot(scope);
+    if (!slot || !uuid.test(findingId ?? '') || !Number.isSafeInteger(findingVersion)) {
+      await send({ status: 'failed', result: { reason: 'No matching manual recovery finding' } });
+      return;
+    }
+    const commandVersion = this.#control.command.version;
+    const valid = () => authority === this.#controlAuthority && !this.#closed && this.#now() < this.#pollDeadline &&
+      this.#control.command.version === commandVersion && this.#control.revision === operation.revision;
+    const payload = { operationId: id, findingId, version: findingVersion, revision: operation.revision, commandVersion };
+    const config = await this.#interventionConfig(operation);
+    let proof;
+    try { proof = await recovery.proveClear(config, slot); } catch { return; }
+    if (!proof.complete || proof.unresolved) return;
+    if (!proof.flat || proof.workingOrders) {
+      await send({ status: 'failed', result: { reason: 'Recovery requires a flat scope without working orders' } });
+      return;
+    }
+    if (!valid()) return;
+    try { recovery.stageClear(slot, payload); } catch {
+      await send({ status: 'failed', result: { reason: 'The recovery finding has changed' } });
+      return;
+    }
+    const result = await send({ status: 'completed', result: { orders: [], positions: [] } });
+    if (valid() && result?.operation?.id === id && result.operation.status === 'completed' &&
+        await recovery.clear(slot, payload, config, valid)) this.#refreshRecoveryControls();
   }
 
   async #perform(operation, authority) {

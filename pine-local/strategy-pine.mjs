@@ -80,6 +80,13 @@ export function createStrategyPineReader({ origin, token, agentId, fetchImpl = f
       selected.references.every((reference, index) => snapshot.definitions[index] &&
         selected.catalog.get(reference) === snapshot.definitions[index]));
   };
+  read.fingerprint = (result) => {
+    if (!read.isCurrent(result)) return undefined;
+    const snapshot = evidence.get(result);
+    return idFor(snapshot.definitions.map(({ indicator }) => ({ source: indicator.source,
+      inputs: Object.entries(indicator.inputs).sort(([first], [second]) => first.localeCompare(second)),
+      timeframe: indicator.screenerTimeframe })));
+  };
   read.close = async () => {
     if (closed) return;
     closed = true;

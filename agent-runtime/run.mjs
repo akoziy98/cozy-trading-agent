@@ -3,8 +3,13 @@ import { prepareRuntimeLaunch, readRuntimeArguments, RuntimeLaunchError } from '
 import { createUsageMeter } from './decisions/usage.mjs';
 
 let launch;
-try {
-  const { connectionCheck, dynamicsRules, minutes, requireFlat, strategyPlanPath } = readRuntimeArguments(process.argv.slice(2));
+async function run({ connectionCheck, dynamicsRules, minutes, requireFlat, strategyPlanPath, recoverStop, disableStrategyState }) {
+  if (recoverStop) {
+    const { recoverInterruptedStop } = await import('./stop-recovery.mjs');
+    await recoverInterruptedStop();
+    console.log('Cozy confirmed the interrupted Stop. The agent remains stopped.');
+    return;
+  }
   const usage = createUsageMeter({ multipleThreads: true });
   const compileUsage = createUsageMeter();
   let attempts = 0, compileAttempts = 0;
@@ -17,8 +22,14 @@ try {
       onCompileAttempt() { compileAttempts++; }, onCompileUsage(event) { compileUsage.accept(event); },
     }),
   };
-  launch = await prepareRuntimeLaunch(process.env, { connectionCheck, dynamicsRules, requireFlat, strategyPlanPath, decisionOptions });
-  if (connectionCheck) {
+  launch = await prepareRuntimeLaunch(process.env, { connectionCheck, dynamicsRules, requireFlat, strategyPlanPath, decisionOptions,
+    disableStrategyState });
+  if (launch.disabledStrategyState) {
+    try { await launch.adapter.close(); } finally {
+      try { await launch.adapter.broker.close?.(); } finally { await launch.store.close(); }
+    }
+    console.log('Persistent strategy execution was disabled after a flat-scope check. The saved state is retained.');
+  } else if (connectionCheck) {
     try { await launch.adapter.broker.close?.(); } finally { await launch.store.close(); }
     console.log('Cozy and the saved Bybit account were verified. No trading loop was started.');
   } else {
@@ -49,6 +60,10 @@ try {
     if (window) console.log(JSON.stringify({ event: 'entry-window-started', agentId: launch.agentId,
       startTime: new Date(window.startedAt).toISOString(), endTime: new Date(window.endsAt).toISOString() }));
   }
+}
+
+try {
+  await run(readRuntimeArguments(process.argv.slice(2)));
 } catch (error) {
   try { await launch?.store.close(); } catch { /* Do not expose a local state path or adapter error. */ }
   console.error(error instanceof RuntimeLaunchError ? error.message :

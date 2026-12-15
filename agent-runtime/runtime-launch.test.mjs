@@ -16,6 +16,15 @@ const acknowledgement = { commandVersion: 3, globalPauseVersion: 2, revision: 1 
 const strategyPlanPath = '/private/strategy plans/agent.json';
 const bundledFile = (name) => fileURLToPath(new URL(`../broker/bybit/${name}`, import.meta.url));
 
+test('maintenance commands require the exact standalone recovery or prepared disable form', () => {
+  assert.deepEqual(readRuntimeArguments(['--recover-stop']), { recoverStop: true });
+  assert.deepEqual(readRuntimeArguments(['--disable-strategy-state', '--strategy-plan', strategyPlanPath]), {
+    connectionCheck: false, dynamicsRules: false, minutes: undefined, strategyPlanPath, disableStrategyState: true,
+  });
+  assert.throws(() => readRuntimeArguments(['--disable-strategy-state']));
+  assert.throws(() => readRuntimeArguments(['--recover-stop', '--entry-minutes', '2']));
+});
+
 function fixture({ mode = 'observe', broker, approval = true, claimStatus = 200, command = { enabled: true, stopped: false, version: 3 },
   environment = 'mainnet', observationOnly = false, lease = true, leaseOnRetry = false, credentials = bybit,
   credentialStatus = 200, restarting = false, extraAgent, defaults = false,
