@@ -10,7 +10,18 @@ const MAX_PLOTS = 8;
 const engineStatuses = new Set(['waiting-data', 'calculating', 'insufficient-history', 'stale', 'error', 'disabled']);
 const digest = (value) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 
-export function createPineService({ config, candleSource, engine, workspaceCatalog, strategyBindings, now = Date.now, replyBudgetMs = 1_300 }) {
+function waitFor(promise, signal) {
+  if (!signal) return promise;
+  signal.throwIfAborted();
+  return new Promise((resolve, reject) => {
+    const abort = () => reject(signal.reason);
+    signal.addEventListener('abort', abort, { once: true });
+    promise.then(resolve, reject).finally(() => signal.removeEventListener('abort', abort));
+  });
+}
+
+export function createPineService({ config, candleSource, engine, workspaceCatalog, strategyBindings, signal: lifetimeSignal,
+  now = Date.now, replyBudgetMs = 1_300 }) {
   const cache = new Map();
   const activeReads = new Map();
   const resolved = new WeakMap();
@@ -33,13 +44,13 @@ export function createPineService({ config, candleSource, engine, workspaceCatal
     if (latest.executionId !== indicator.executionId || JSON.stringify(latest.plotIds) !== JSON.stringify(indicator.plotIds)) return 'stale';
   }
 
-  function evaluate(indicator, snapshot) {
+  function evaluate(indicator, snapshot, allowFormingUpdates) {
     const { definition, executionId } = indicator;
     const hash = digest(snapshot.candles);
     const series = snapshot.key;
     const key = { workspaceId: 'local-pine', consumerId: 'local-pine', context: 'screener', indicatorId: executionId,
       revision: definition.revision, generation: 1, series };
-    const cacheKey = JSON.stringify([executionId, series, hash]);
+    const cacheKey = JSON.stringify([executionId, series, hash, allowFormingUpdates]);
     const existing = usesAuxiliary.has(indicator) ? undefined : cache.get(cacheKey);
     cache.delete(cacheKey);
     if (existing) {
@@ -67,7 +78,7 @@ export function createPineService({ config, candleSource, engine, workspaceCatal
         if (!sameSeries(auxiliary?.key, query.series)) return unavailable('error');
         if (!auxiliary.liveConnected || !auxiliary.candles?.length) return unavailable('waiting-data');
         if (!auxiliary.historyComplete) return unavailable('insufficient-history');
-        if (!snapshotCurrent(auxiliary, now())) return unavailable('stale');
+        if (!snapshotCurrent(auxiliary, now(), allowFormingUpdates)) return unavailable('stale');
         const candles = auxiliary.candles.filter(({ openTime }) =>
           (query.from === undefined || openTime >= query.from) &&
           (query.to === undefined || openTime < query.to)).slice(-query.limit);
@@ -105,25 +116,24 @@ export function createPineService({ config, candleSource, engine, workspaceCatal
       candle.openTime === Math.floor(clock / intervals[timeframe]) * intervals[timeframe];
   }
 
-  function snapshotCurrent(snapshot, clock) {
+  function snapshotCurrent(snapshot, clock, allowFormingUpdates) {
     return snapshot?.liveConnected && snapshot.liveCurrent && snapshot.historyComplete &&
       snapshot.candles?.length > 0 && current(snapshot.candles.at(-1), snapshot.key.timeframe, clock) &&
-      (!candleSource.isSnapshotCurrent || candleSource.isSnapshotCurrent(snapshot));
+      (!candleSource.isSnapshotCurrent || candleSource.isSnapshotCurrent(snapshot, { allowFormingUpdates }));
   }
 
-  async function cell(indicator, original, symbol) {
+  async function cell(indicator, original, symbol, allowFormingUpdates) {
     if (!original?.liveConnected || !original.candles?.length) return { status: 'waiting-data' };
     if (!original.historyComplete) return { status: 'insufficient-history' };
     const { timeframe } = indicator.column;
     const { key } = original;
     const candles = original.candles.slice(-candleSnapshotLimit(timeframe));
     const candle = candles.at(-1);
-    if (key?.symbol !== symbol || key?.timeframe !== timeframe || !original.liveCurrent ||
-        (candleSource.isSnapshotCurrent && !candleSource.isSnapshotCurrent(original)) ||
-        !current(candle, timeframe, now())) return { status: 'stale' };
-    const { result, dependencies, auxiliaryStatus } = await evaluate(indicator, { key, candles, historyComplete: true });
+    if (key?.symbol !== symbol || key?.timeframe !== timeframe ||
+        !snapshotCurrent(original, now(), allowFormingUpdates)) return { status: 'stale' };
+    const { result, dependencies, auxiliaryStatus } = await evaluate(indicator, { key, candles, historyComplete: true }, allowFormingUpdates);
     if (auxiliaryStatus) return { status: auxiliaryStatus };
-    if (dependencies.some((snapshot) => !snapshotCurrent(snapshot, now()))) return { status: 'stale' };
+    if (dependencies.some((snapshot) => !snapshotCurrent(snapshot, now(), allowFormingUpdates))) return { status: 'stale' };
     if (result?.status !== 'ready') return { status: engineStatuses.has(result?.status) ? result.status : 'error' };
     const snapshotVersion = candles.reduce((latest, bar) => Math.max(latest, bar.eventTime), candle.eventTime);
     if (result.asOf !== snapshotVersion || !current(candle, timeframe, now())) return { status: 'stale' };
@@ -139,7 +149,7 @@ export function createPineService({ config, candleSource, engine, workspaceCatal
     return { status: 'insufficient-history', plots, dependencies };
   }
 
-  function plan(input) {
+  function plan(input, allowFormingUpdates) {
     const { agentId, screeners } = requestSchema.parse(input);
     const bindings = config.agents?.get(agentId.toLowerCase());
     const sources = screeners.map(({ name, symbols }) => {
@@ -151,8 +161,9 @@ export function createPineService({ config, candleSource, engine, workspaceCatal
       return { name, symbols: [...new Set(symbols)], indicators, configured: wanted.length > 0,
         hasAllSettings: wanted.length === indicators.length, rows: [] };
     });
+    const limit = config.maxSymbolsPerRead ?? sources.reduce((total, { symbols }) => total + symbols.length, 0);
     const jobs = [];
-    for (let offset = 0; jobs.length < config.maxSymbolsPerRead; offset++) {
+    for (let offset = 0; jobs.length < limit; offset++) {
       const previous = jobs.length;
       for (const source of sources) {
         const symbol = source.symbols[offset];
@@ -160,25 +171,26 @@ export function createPineService({ config, candleSource, engine, workspaceCatal
           const row = { symbol, indicators: new Map(), done: false };
           source.rows.push(row);
           jobs.push({ source, row });
-          if (jobs.length >= config.maxSymbolsPerRead) break;
+          if (jobs.length >= limit) break;
         }
       }
       if (jobs.length === previous) break;
     }
-    const identity = JSON.stringify(sources.map(({ name, indicators, symbols, configured, hasAllSettings }) =>
+    const identity = JSON.stringify([allowFormingUpdates, ...sources.map(({ name, indicators, symbols, configured, hasAllSettings }) =>
       [name, indicators.map(({ binding, indicator: { column, executionId, plotId, plotIds } }) =>
-        [binding.workspace, column.id, column.name, column.timeframe, plotId, plotIds, executionId]), configured, hasAllSettings, symbols]));
-    return { identity, sources, jobs };
+        [binding.workspace, column.id, column.name, column.timeframe, plotId, plotIds, executionId]), configured, hasAllSettings, symbols])]);
+    return { identity, sources, jobs, allowFormingUpdates };
   }
 
-  async function warm({ jobs }) {
+  async function warm({ jobs, allowFormingUpdates }, canContinue) {
     const reads = new Map();
     let cursor = 0;
     async function worker() {
-      for (;;) {
+      while (canContinue()) {
         const job = jobs[cursor++];
         if (!job) return;
         for (const { binding, indicator } of job.source.indicators) {
+          if (!canContinue()) return;
           const { id, timeframe } = indicator.column;
           const { symbol } = job.row;
           const seriesKey = `${symbol}/${timeframe}`;
@@ -187,8 +199,10 @@ export function createPineService({ config, candleSource, engine, workspaceCatal
             if (status) { job.row.indicators.set(id, { value: { status } }); continue; }
             if (!reads.has(seriesKey)) reads.set(seriesKey, Promise.resolve().then(() => candleSource.snapshot({ symbol, timeframe })));
             const snapshot = await reads.get(seriesKey);
+            if (!canContinue()) return;
             const updatedStatus = configurationStatus(resolve(binding), indicator);
-            job.row.indicators.set(id, { value: updatedStatus ? { status: updatedStatus } : await cell(indicator, snapshot, symbol), snapshot });
+            const value = updatedStatus ? { status: updatedStatus } : await cell(indicator, snapshot, symbol, allowFormingUpdates);
+            job.row.indicators.set(id, { value, snapshot });
           } catch { job.row.indicators.set(id, { value: { status: 'unavailable' } }); }
         }
         job.row.done = true;
@@ -218,7 +232,7 @@ export function createPineService({ config, candleSource, engine, workspaceCatal
     }));
   }
 
-  function response({ sources }) {
+  function response({ sources, allowFormingUpdates }) {
     const clock = now();
     return { screeners: sources.map(({ name, indicators, symbols, configured, hasAllSettings, rows }) => {
       const groups = indicators.map(({ binding, indicator }) => {
@@ -238,8 +252,8 @@ export function createPineService({ config, candleSource, engine, workspaceCatal
           const value = entry?.value.plots?.get(plotId)?.reading ?? { status: entry?.value.status ?? 'waiting-data' };
           const expired = value.status === 'ready' &&
             (!current({ openTime: value.candleOpenTimeMs, eventTime: value.asOfMs }, timeframe, clock) ||
-              (candleSource.isSnapshotCurrent && !candleSource.isSnapshotCurrent(snapshot)) ||
-              entry.value.dependencies?.some((auxiliary) => !snapshotCurrent(auxiliary, clock)));
+              !snapshotCurrent(snapshot, clock, allowFormingUpdates) ||
+              entry.value.dependencies?.some((auxiliary) => !snapshotCurrent(auxiliary, clock, allowFormingUpdates)));
           return [id, expired ? { status: 'stale' } : value];
         })) })) : [],
         complete: selectionComplete && columns.every(({ status }) => status !== 'stale') &&
@@ -248,19 +262,43 @@ export function createPineService({ config, candleSource, engine, workspaceCatal
     }) };
   }
 
-  async function read(input) {
-    const newPlan = plan(input);
+  async function read(input, { waitForCompletion = false, allowFormingUpdates = false, signal } = {}) {
+    const requestSignal = lifetimeSignal && signal ? AbortSignal.any([lifetimeSignal, signal]) : lifetimeSignal ?? signal;
+    requestSignal?.throwIfAborted();
+    const newPlan = plan(input, waitForCompletion && allowFormingUpdates === true);
     if (!newPlan.jobs.length) return response(newPlan);
     const { identity } = newPlan;
     let active = activeReads.get(identity);
+    while (waitForCompletion && (active?.cancelled || (!active && activeReads.size >= MAX_BACKGROUND_READS))) {
+      const available = active?.done ?? Promise.race([...activeReads.values()].map(({ done }) => done));
+      await waitFor(available, requestSignal);
+      requestSignal?.throwIfAborted();
+      active = activeReads.get(identity);
+    }
     if (!active && activeReads.size < MAX_BACKGROUND_READS) {
-      active = { plan: newPlan, done: warm(newPlan).finally(() => activeReads.delete(identity)) };
+      active = { plan: newPlan, background: false, waiters: 0, cancelled: false };
+      active.done = Promise.resolve().then(() => warm(newPlan,
+        () => !active.cancelled && !lifetimeSignal?.aborted)).finally(() => activeReads.delete(identity));
       activeReads.set(identity, active);
     }
-    if (!active) return response(newPlan);
-    let timer;
-    try { await Promise.race([active.done, new Promise((resolve) => { timer = setTimeout(resolve, replyBudgetMs); })]); }
-    finally { clearTimeout(timer); }
+    if (!active || active.cancelled) return response(newPlan);
+    if (waitForCompletion) {
+      active.waiters++;
+      try { await waitFor(active.done, requestSignal); }
+      finally {
+        active.waiters--;
+        if (requestSignal?.aborted && active.waiters === 0 && !active.background) active.cancelled = true;
+      }
+    } else {
+      // Partial replies keep warming in the background. Completion waiters
+      // only abandon plans that no other caller is using.
+      active.background = true;
+      let timer;
+      const budget = new Promise((resolve) => { timer = setTimeout(resolve, replyBudgetMs); });
+      try { await waitFor(Promise.race([active.done, budget]), requestSignal); }
+      finally { clearTimeout(timer); }
+    }
+    requestSignal?.throwIfAborted();
     return response(active.plan);
   }
   return { read };

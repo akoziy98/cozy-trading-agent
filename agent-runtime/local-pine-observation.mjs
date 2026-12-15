@@ -4,6 +4,11 @@ const maxSymbols = 1_000;
 const maxPineBytes = 32 * 1024;
 const maxStrategyPineBytes = 128 * 1024;
 const pineTimeoutMs = 2_000;
+const strategyBatchSize = 32;
+const strategyBatchTimeoutMs = 8_000;
+const strategyScanTimeoutMs = 90_000;
+const strategyColumnLimit = 64;
+const strategyRetryShift = 15;
 const symbolPattern = /^[A-Z0-9]{1,32}USDT$/;
 const indicatorId = /^[a-z0-9][a-z0-9_.:-]{0,95}$/i;
 const missingStatuses = new Set([
@@ -32,6 +37,10 @@ export async function collectLocalPine(input, { agentId, readPine, signal, timeo
       }
     }
   }
+  return readPineBatch({ agentId, screeners }, readPine, signal, timeoutMs);
+}
+
+async function readPineBatch({ agentId, screeners }, readPine, signal, timeoutMs, waitForCompletion = false) {
   const deadline = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]);
   if (deadline.aborted) return { screeners };
   let aborted;
@@ -40,7 +49,8 @@ export async function collectLocalPine(input, { agentId, readPine, signal, timeo
     deadline.addEventListener('abort', aborted, { once: true });
   });
   try {
-    const response = await Promise.race([readPine({ agentId, screeners }, { signal: deadline }), timeout]);
+    const options = { signal: deadline, ...(waitForCompletion && { waitForCompletion, allowFormingUpdates: true }) };
+    const response = await Promise.race([readPine({ agentId, screeners }, options), timeout]);
     return { screeners, response };
   } catch {
     // Transport failures and endpoint details are not part of model input or logs.
@@ -48,6 +58,84 @@ export async function collectLocalPine(input, { agentId, readPine, signal, timeo
   } finally {
     deadline.removeEventListener('abort', aborted);
   }
+}
+
+export async function collectStrategyPine(input, {
+  agentId, readPine, signal, offset = 0, timeoutMs = strategyScanTimeoutMs, batchTimeoutMs = strategyBatchTimeoutMs,
+}) {
+  const watched = new Set(input.watchlist.map(({ symbol }) => symbol).filter(ticker));
+  const candidates = scopes(input);
+  const pairs = [];
+  for (let i = 0; candidates.some(({ symbols }) => i < symbols.length); i++) {
+    for (const { name, symbols } of candidates) {
+      if (symbols[i]) pairs.push({ name, symbol: symbols[i] });
+    }
+  }
+  const priority = pairs.filter(({ symbol }) => watched.has(symbol));
+  const remaining = pairs.filter(({ symbol }) => !watched.has(symbol));
+  const from = remaining.length ? offset % remaining.length : 0;
+  const queue = [...priority, ...remaining.slice(from), ...remaining.slice(0, from)];
+  const deadline = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]);
+  const batches = [];
+  let attempted = 0;
+  while (attempted < queue.length && !deadline.aborted) {
+    const grouped = new Map();
+    for (const { name, symbol } of queue.slice(attempted, attempted + strategyBatchSize)) {
+      if (!grouped.has(name)) grouped.set(name, { ...named(name), symbols: [] });
+      grouped.get(name).symbols.push(symbol);
+      attempted++;
+    }
+    batches.push(await readPineBatch({ agentId, screeners: [...grouped.values()] },
+      readPine, deadline, batchTimeoutMs, true));
+  }
+  const unfinished = attempted < queue.length;
+  const interruptedBatch = batches.some(({ response }) => response === undefined);
+  // Rotate a timed-out prefix even when every batch was submitted.
+  const nextOffset = unfinished ? from + Math.max(1, attempted - priority.length) :
+    interruptedBatch ? from + strategyRetryShift : 0;
+  return { batches, nextOffset };
+}
+
+function mergeStrategyBatches(batches, isColumnCurrent) {
+  const scopes = new Map();
+  for (const { screeners, response } of batches) {
+    const sources = Array.isArray(response?.screeners) ? response.screeners : [];
+    for (const { name, symbols } of screeners) {
+      if (!scopes.has(name)) scopes.set(name, { ...named(name), symbols: [], columns: new Map(), rows: [],
+        complete: true, selectionComplete: true, selectionCompleteSymbols: new Set(), configured: true });
+      const scope = scopes.get(name);
+      scope.symbols.push(...symbols);
+      const sourcesForName = sources.filter((source) => source?.name === name);
+      const source = sourcesForName.length === 1 ? sourcesForName[0] : undefined;
+      const raw = Array.isArray(source?.columns) ? source.columns : [];
+      const current = columnsFor(source, strategyColumnLimit, (column) =>
+        raw.filter((item) => item?.id === column?.id).length === 1 && isColumnCurrent?.(response, column) !== false) ?? [];
+      const valid = new Map(current.map(({ id }) => [id, raw.find((item) => item.id === id)]));
+      for (const [id, column] of valid) {
+        const previous = scope.columns.get(id);
+        if (!scope.columns.has(id)) scope.columns.set(id, column);
+        else if (!previous || previous.timeframe !== column.timeframe ||
+          referenceKey(previous.reference) !== referenceKey(column.reference)) scope.columns.set(id, undefined);
+      }
+      const requested = new Set(symbols);
+      for (const row of Array.isArray(source?.rows) ? source.rows : []) {
+        if (!requested.has(row?.symbol)) continue;
+        scope.rows.push({ symbol: row.symbol, indicators: Object.fromEntries([...valid.keys()].flatMap((id) =>
+          Object.hasOwn(row.indicators ?? {}, id) ? [[id, row.indicators[id]]] : [])) });
+      }
+      const validColumns = valid.size > 0 && valid.size === raw.length;
+      const selectionComplete = source?.selectionComplete === true && validColumns;
+      scope.complete &&= source?.complete === true && validColumns;
+      scope.selectionComplete &&= selectionComplete;
+      if (selectionComplete) for (const symbol of symbols) scope.selectionCompleteSymbols.add(symbol);
+    }
+  }
+  return {
+    screeners: [...scopes.values()].map(({ name, symbols }) => ({ ...named(name), symbols })),
+    response: { screeners: [...scopes.values()].map(({ symbols, columns, ...scope }) => ({
+      ...scope, columns: [...columns.values()].filter(Boolean),
+    })) },
+  };
 }
 
 const label = (value, limit) => typeof value === 'string' && value.trim().length > 0 && value.length <= limit &&
@@ -96,7 +184,7 @@ function referenceKey(reference) {
     return JSON.stringify([workspaceId.toLowerCase(), indicatorId, plotId]);
 }
 
-function applyPineSelection(screener, candidates, columns, rawColumns) {
+function applyPineSelection(screener, candidates, columns, rawColumns, requested) {
   const { pineFilters = [], pineSort } = screener.selection;
   const references = new Map();
   for (const { id } of columns ?? []) {
@@ -132,13 +220,20 @@ function applyPineSelection(screener, candidates, columns, rawColumns) {
   const complete = marketComplete === true && evaluated === marketTotal && (!pineSort || ranked === matched.length);
   screener.rows = matched.map(({ row }) => row);
   screener.complete = complete;
-  screener.pineSelection = { marketTotal, candidates: rows.length, evaluated, matched: matched.length,
+  screener.pineSelection = { marketTotal, candidates: rows.length, ...(requested && { requested: rows.filter(({ symbol }) => requested.has(symbol)).length }),
+    evaluated, matched: matched.length,
     ...(pineSort && { ranked }), complete };
 }
 
 export function attachLocalPine(input, collected, maxInputBytes, {
   nowMs = Date.now(), maxValueAgeMs = Infinity, strategySelection = false, applySelection = false, isColumnCurrent,
+  beforeProject,
 } = {}) {
+  const fullScan = Array.isArray(collected.batches);
+  if (fullScan) {
+    collected = mergeStrategyBatches(collected.batches, isColumnCurrent);
+    isColumnCurrent = undefined;
+  }
   const remote = Array.isArray(collected.response?.screeners) ? collected.response.screeners : [];
   const eligible = scopes(input);
   const items = eligible.map(({ name, symbols }, index) => {
@@ -146,7 +241,7 @@ export function attachLocalPine(input, collected, maxInputBytes, {
     const allowed = new Set(symbols);
     const matched = remote.filter((scope) => scope?.name === name);
     const source = matched.length === 1 ? matched[0] : undefined;
-    const columns = columnsFor(source, strategySelection ? 64 : 32, isColumnCurrent);
+    const columns = columnsFor(source, strategySelection ? strategyColumnLimit : 32, isColumnCurrent);
     const scope = {
       ...named(name), status: 'unavailable', columns: columns ?? [], rows: [],
       coverage: { eligible: symbols.length, requested: requested.length, returned: requested.length, complete: false },
@@ -155,7 +250,7 @@ export function attachLocalPine(input, collected, maxInputBytes, {
     };
     const bySymbol = new Map(Array.isArray(source?.rows) ? source.rows.flatMap((row) =>
       ticker(row?.symbol) ? [[row.symbol, row.indicators]] : []) : []);
-    let candidates = columns?.length ? requested.flatMap((symbol) => {
+    const candidates = columns?.length ? requested.flatMap((symbol) => {
       if (!allowed.has(symbol) || !bySymbol.has(symbol)) return [];
       const indicators = bySymbol.get(symbol);
       return [{ symbol, indicators: columns.map((column) =>
@@ -163,18 +258,33 @@ export function attachLocalPine(input, collected, maxInputBytes, {
           ? indicators[column.id] : undefined, nowMs, maxValueAgeMs)) }];
     }) : [];
     const screener = input.screeners[index];
-    if (applySelection && hasObservationPineSelection(screener.selection)) {
-      applyPineSelection(screener, candidates, columns, source?.columns ?? []);
-      const byCandidate = new Map(candidates.map((row) => [row.symbol, row]));
-      const retained = new Set([...input.watchlist, ...screener.rows].map(({ symbol }) => symbol));
-      candidates = [...retained].flatMap((symbol) => byCandidate.has(symbol) ? [byCandidate.get(symbol)] : []);
-      scope.coverage.eligible = retained.size;
-      scope.coverage.requested = requested.filter((symbol) => retained.has(symbol)).length;
+    const filtered = applySelection && hasObservationPineSelection(screener.selection);
+    if (filtered) {
+      applyPineSelection(screener, candidates, columns, source?.columns ?? [], fullScan ? new Set(requested) : undefined);
+    } else if (fullScan) {
+      const expected = new Set(screener.rows.map(({ symbol }) => symbol));
+      const checked = candidates.filter(({ symbol, indicators }) => expected.has(symbol) &&
+        source?.selectionCompleteSymbols.has(symbol) && indicators.every(({ status }) => status === 'ready')).length;
+      screener.pineScan = { marketTotal: screener.total, candidates: expected.size,
+        requested: requested.filter((symbol) => expected.has(symbol)).length, checked,
+        complete: screener.complete && checked === screener.total };
     }
-    return { scope, candidates, configured: columns?.length > 0,
+    return { scope, candidates, filtered, requested, screener, configured: columns?.length > 0,
       sourceComplete: source?.complete !== false && columns?.length === source?.columns?.length,
       notConfigured: source?.configured !== true && columns?.length === 0 && source?.columns?.length === 0 };
   });
+  beforeProject?.(items.map(({ candidates }) => new Set(candidates.filter(({ indicators }) =>
+    indicators.some(({ status }) => status === 'ready')).map(({ symbol }) => symbol))));
+  for (const item of items) {
+    const { scope, candidates, filtered, requested, screener } = item;
+    if (!fullScan && !filtered) continue;
+    const byCandidate = new Map(candidates.map((row) => [row.symbol, row]));
+    const retained = new Set([...input.watchlist, ...screener.rows].map(({ symbol }) => symbol));
+    item.candidates = [...retained].flatMap((symbol) => byCandidate.has(symbol) ? [byCandidate.get(symbol)] : []);
+    scope.coverage.eligible = retained.size;
+    scope.coverage.requested = requested.filter((symbol) => retained.has(symbol)).length;
+    if (fullScan) scope.coverage.inputOmitted = item.candidates.length;
+  }
   const budget = Math.min(strategySelection ? maxStrategyPineBytes : maxPineBytes,
     maxInputBytes - bytes(input) - Buffer.byteLength(',"pine":'));
   const pine = { status: 'unavailable', screeners: items.map(({ scope }) => scope) };
@@ -206,6 +316,7 @@ export function attachLocalPine(input, collected, maxInputBytes, {
       const size = bytes(row) + (scope.rows.length ? 1 : 0);
       if (used + size > budget) continue;
       scope.rows.push(row);
+      if (fullScan) scope.coverage.inputOmitted--;
       used += size;
     }
   }

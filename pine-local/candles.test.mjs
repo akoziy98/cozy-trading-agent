@@ -98,6 +98,55 @@ test('shares one public candle stream per timeframe and one warmup for identical
   });
 });
 
+test('a later Pine batch uses a current forming candle already seen on the same socket', async t => {
+  const { source, sockets, setTime } = fixture(t);
+  const initial = source.snapshot({ symbol, timeframe });
+  sockets[0].open();
+  sockets[0].sendBars({
+    ETHUSDT: [bar(slot, { close: 103, closed: false, revision: 3 }),
+      bar(slot, { close: 102, closed: false, revision: 2, eventTime: slot + 2_000 })],
+    SOLUSDT: [bar(slot, { closed: false })],
+  });
+  await initial;
+  const later = await source.snapshot({ symbol: 'ETHUSDT', timeframe });
+  assert.equal(later.historyComplete, true);
+  assert.equal(later.liveCurrent, true);
+  assert.equal(later.candles.at(-1).close, 103);
+  assert.equal(source.isSnapshotCurrent(later), true);
+
+  setTime(slot + step + 1_000);
+  assert.equal((await source.snapshot({ symbol: 'SOLUSDT', timeframe })).liveCurrent, false);
+});
+
+test('a later Pine batch never reuses cached forming data from before a reconnect', async t => {
+  const { source, sockets } = fixture(t);
+  const initial = source.snapshot({ symbol, timeframe });
+  sockets[0].open();
+  sockets[0].sendBars({ ETHUSDT: [bar(slot, { closed: false })] });
+  await initial;
+  sockets[0].close();
+  while (sockets.length === 1) await sleep(1);
+  sockets[1].open();
+  const later = await source.snapshot({ symbol: 'ETHUSDT', timeframe });
+  assert.equal(later.liveConnected, true);
+  assert.equal(later.liveCurrent, false);
+});
+
+test('observation can use a sampled bar after a newer tick but not after a history correction', async t => {
+  const { source, sockets } = fixture(t);
+  const pending = source.snapshot({ symbol, timeframe });
+  sockets[0].open();
+  sockets[0].sendBars({ [symbol]: [bar(slot, { closed: false })] });
+  const sampled = await pending;
+  const options = { allowFormingUpdates: true };
+  sockets[0].sendBars({ [symbol]: [bar(slot, { closed: false, close: 102, eventTime: slot + 2_000 })] });
+  assert.equal(source.isSnapshotCurrent(sampled), false);
+  assert.equal(source.isSnapshotCurrent(sampled, options), true);
+
+  sockets[0].sendBars({ [symbol]: [bar(slot - step, { close: 103, eventTime: slot + 2_500 })] });
+  assert.equal(source.isSnapshotCurrent(sampled, options), false);
+});
+
 test('blocks current readiness after disconnect and does not reuse an old forming bar on reconnect', async t => {
   const { source, sockets } = fixture(t);
   const initial = source.snapshot({ symbol, timeframe });

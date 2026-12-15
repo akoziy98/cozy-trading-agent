@@ -1,9 +1,12 @@
+import { isDeepStrictEqual } from 'node:util';
 import { collectLocalPine, attachLocalPine } from './local-pine-observation.mjs';
 import { readCozyClosedCandles } from './decisions/cozy-market-tools.mjs';
 import { matchesStrategyPreparation } from './decisions/strategy-preparation.mjs';
 
 const symbol = 'ETHUSDT';
 const fiveMinutes = 300_000;
+const block58Plots = new Set(['B58_BAR_CLOSE_MS', 'B58_STATE', 'B58_SIGNAL', 'B58_ZONE_BORN_MS',
+  'B58_TOP_5M', 'B58_BOTTOM_5M', 'B58_ATR_5M', 'B58_OUTSIDE']);
 const orderOutcomes = new Set(['filled', 'cancelled', 'rejected', 'not_dispatched']);
 const slotMatches = (a, b) => a?.symbol === b?.symbol && a?.positionIdx === b?.positionIdx;
 const forSlot = (rows, slot) => rows.filter((row) => slotMatches(row, slot));
@@ -207,7 +210,17 @@ export function createBlock58Runtime({ agentId, broker, store, plan, getPine, or
     const definition = getPine.fingerprint?.(collected.response);
     if (!definition) return {};
     const readings = new Map(row.indicators.map(({ id, value }) => [id, value]));
-    const observation = block58Observation(Object.fromEntries(screener.columns.map(({ id, name }) => [name, readings.get(id)])));
+    const [selectedIndicator] = context.config.customIndicators;
+    const source = collected.response?.screeners?.find(({ name }) => name === selection.name);
+    const plots = new Map();
+    for (const { id, reference } of source?.columns ?? []) {
+      if (reference?.workspaceId?.toLowerCase() !== selectedIndicator.workspaceId.toLowerCase() ||
+        reference.indicatorId !== selectedIndicator.indicatorId || !block58Plots.has(reference.plotId)) continue;
+      if (plots.has(reference.plotId) || !readings.has(id)) return {};
+      plots.set(reference.plotId, readings.get(id));
+    }
+    if (plots.size !== block58Plots.size) return {};
+    const observation = block58Observation(Object.fromEntries(plots));
     return { observation, definition, verify: () => getPine.isCurrent?.(collected.response) === true &&
       observation?.at === Math.floor(now() / fiveMinutes) * fiveMinutes };
   }
@@ -243,11 +256,15 @@ export function createBlock58Runtime({ agentId, broker, store, plan, getPine, or
         decideBlock58(store.getScope(scope).state, { now: now(), revision, ...observation, position, intents,
         policy: policy ?? {} });
       if (!proposal) continue;
-      if (proposal.action === 'enter' && (!entriesAllowed || !sourceAllowed || managedPosition || symbolOccupied || !policy || !observation.verify?.() ||
+      if (proposal.action !== 'enter') return { scope, proposal };
+      const currentSignal = observation.observation;
+      const verifyPine = () => currentSignal?.zoneState === 1 && currentSignal.signal !== 0 && observation.verify?.() === true &&
+        isDeepStrictEqual(currentSignal, store.getScope(scope)?.state.observation);
+      if (!entriesAllowed || !sourceAllowed || managedPosition || symbolOccupied || !policy || !verifyPine() ||
         !matchesStrategyPreparation(plan, { agentId, revision, config }) ||
         (scope.positionIdx !== 0 && scope.positionIdx !== (proposal.request.side === 'Buy' ? 1 : 2)) ||
-        slots.some((item) => store.getIntents(item, { pendingOnly: true }).length))) continue;
-      return { scope, proposal, verifyPine: proposal.action === 'enter' ? observation.verify : undefined };
+        slots.some((item) => store.getIntents(item, { pendingOnly: true }).length)) continue;
+      return { scope, proposal, verifyPine };
     }
     return null;
   }
