@@ -60,6 +60,7 @@ function mergeBar(series, entry) {
   series.bars.set(openTime, entry);
   series.absent.delete(openTime);
   series.version++;
+  if (isClosed) series.historyVersion++;
 }
 
 function discardForming(series) {
@@ -243,7 +244,7 @@ export function createCandleSource({ origin, fetch: fetchCandle = globalThis.fet
         delay: reconnectMs, connected: false };
       frames.set(key.timeframe, frame);
     }
-    const series = { key, frame, bars: new Map(), absent: new Set(), latestClosed: -1, version: 0 };
+    const series = { key, frame, bars: new Map(), absent: new Set(), latestClosed: -1, version: 0, historyVersion: 0 };
     if (frame.connected && frame.formingSlot === currentSlot(frame.step)) {
       const observed = frame.forming.get(key.symbol);
       if (observed && !observed.candle.isClosed) mergeBar(series, observed);
@@ -337,18 +338,22 @@ export function createCandleSource({ origin, fetch: fetchCandle = globalThis.fet
       expectedOpenTime: end, latestEventTime: latest?.eventTime ?? null,
     };
     if (result.historyComplete && result.liveCurrent) {
-      issuedSnapshots.set(result, { series, version: series.version, socket: series.frame.socket, slot: end });
+      issuedSnapshots.set(result, { series, version: series.version, historyVersion: series.historyVersion,
+        eventTime: latest.eventTime, socket: series.frame.socket, slot: end });
     }
     return result;
   }
 
   /** Revalidate at response assembly, after the asynchronous Pine step. No I/O. */
-  function isSnapshotCurrent(result) {
+  function isSnapshotCurrent(result, { allowFormingUpdates = false } = {}) {
     const proof = issuedSnapshots.get(result);
     if (!proof || lifecycle.signal.aborted) return false;
-    const { series, version, socket, slot } = proof;
-    return !series.evicted && series.version === version && currentSlot(series.frame.step) === slot &&
-      series.frame.connected && series.frame.socket === socket && socket.readyState === 1;
+    const { series, version, historyVersion, eventTime, socket, slot } = proof;
+    if (series.evicted || currentSlot(series.frame.step) !== slot ||
+        !series.frame.connected || series.frame.socket !== socket || socket.readyState !== 1) return false;
+    if (!allowFormingUpdates) return series.version === version;
+    const forming = series.bars.get(slot)?.candle;
+    return series.historyVersion === historyVersion && forming?.isClosed === false && forming.eventTime >= eventTime;
   }
 
   function close() {

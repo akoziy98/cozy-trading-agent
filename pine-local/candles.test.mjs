@@ -132,6 +132,21 @@ test('a later Pine batch never reuses cached forming data from before a reconnec
   assert.equal(later.liveCurrent, false);
 });
 
+test('observation can use a sampled bar after a newer tick but not after a history correction', async t => {
+  const { source, sockets } = fixture(t);
+  const pending = source.snapshot({ symbol, timeframe });
+  sockets[0].open();
+  sockets[0].sendBars({ [symbol]: [bar(slot, { closed: false })] });
+  const sampled = await pending;
+  const options = { allowFormingUpdates: true };
+  sockets[0].sendBars({ [symbol]: [bar(slot, { closed: false, close: 102, eventTime: slot + 2_000 })] });
+  assert.equal(source.isSnapshotCurrent(sampled), false);
+  assert.equal(source.isSnapshotCurrent(sampled, options), true);
+
+  sockets[0].sendBars({ [symbol]: [bar(slot - step, { close: 103, eventTime: slot + 2_500 })] });
+  assert.equal(source.isSnapshotCurrent(sampled, options), false);
+});
+
 test('blocks current readiness after disconnect and does not reuse an old forming bar on reconnect', async t => {
   const { source, sockets } = fixture(t);
   const initial = source.snapshot({ symbol, timeframe });

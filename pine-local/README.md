@@ -16,6 +16,8 @@ The runtime refreshes saved configurations about every 10 seconds. Pine adds val
 
 In Observation, the runtime pages through the market selection and requests Pine in batches. It checks freshness again before applying Pine filters, ranking candidates, and building the model input. The journal reports incomplete data or model input when the scan deadline, candle availability, or context budget limits coverage.
 
+A newer tick in the same open candle can coexist with a sampled observation. A changed closed candle, a reconnect, or a new candle invalidates that sample. Trading uses strict snapshot checks.
+
 `request.security()` reads candles for the same Bybit instrument on the NLPINFO timeframes `1m`, `5m`, `15m`, `30m`, `1h`, `4h`, and `1d`. When an indicator runs on `4h` or `1d`, the main series includes up to 500 closed candles plus the current candle. The shared candle service handles history and subscriptions. The Pine child process requests candle data through a bounded message interface. If an auxiliary series is corrected or disabled during a calculation, the runtime withholds the stale value even if the candle on the main timeframe stays unchanged.
 
 ## Existing file-based observation setup
