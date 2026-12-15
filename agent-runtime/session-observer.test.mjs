@@ -390,7 +390,7 @@ test('a named Pine screen filters before model input and preserves independent w
     }, { isCurrent: () => false, isColumnCurrent: (_result, { id }) => id === 'state-bit' }),
     observer: { async decide(input) {
       assert.deepEqual(input.screeners[0].rows.map(({ symbol }) => symbol), ['BTCUSDT']);
-      assert.deepEqual(input.screeners[0].pineSelection, { marketTotal: 2, candidates: 2, evaluated: 2, matched: 1, complete: true });
+      assert.deepEqual(input.screeners[0].pineSelection, { marketTotal: 2, candidates: 2, requested: 2, evaluated: 2, matched: 1, complete: true });
       assert.equal(input.watched[0].screeners[0].rows[0].symbol, 'ETHUSDT');
       assert.deepEqual(input.pine.screeners[0].columns.map(({ id }) => id), ['state-bit']);
       return waitDecision;
@@ -436,4 +436,296 @@ test('observation distinguishes a checked empty Pine selection from unavailable 
       ['empty market', 'По фильтрам скринера сейчас нет кандидатов.']]);
     assert.equal(writes[0].explanation, expected.get(scenario) ?? 'Правила Pine проверены не по всем строкам. Покрытие выборки неполное.', scenario);
   }
+});
+
+function pagedPineMarket({ selection, readValue, marketTotal = 405, extendPage, columnsCount = 1 }) {
+  const { fetchImpl: request, writes } = fixture();
+  const reference = { workspaceId: agentId, indicatorId: 'balance' };
+  const rule = { ...reference, plotId: 'state' };
+  const scope = 'Full market';
+  const symbols = Array.from({ length: marketTotal }, (_, index) => `PAIR${index}USDT`);
+  const metrics = Object.fromEntries(Array.from({ length: 60 }, (_, index) => [`volume_interval_${index}`, index]));
+  const pages = [];
+  const batches = [];
+  let activeReads = 0;
+  let maxActiveReads = 0;
+  const fetchImpl = async (input, init) => {
+    const response = await request(input, init);
+    const url = new URL(input);
+    if (!url.pathname.endsWith('/session-context')) return response;
+    const data = await response.json();
+    const offset = Number(url.searchParams.get('offset'));
+    const watched = url.searchParams.has('symbols');
+    const pageSymbols = watched ? ['WATCHUSDT'] : symbols.slice(offset, offset + 100);
+    data.config.customIndicators = [reference];
+    data.config.screenerConfigs = [{ name: scope, config: selection(rule) }];
+    data.watchlist = [{ symbol: 'WATCHUSDT' }];
+    data.marketCapabilities = { watchlistBatch: true };
+    data.market.snapshotId = 'common-pine-generation';
+    data.market.page = { offset, limit: 100, total: marketTotal };
+    data.market.metricSources = Object.fromEntries(Object.keys(metrics).map((metric) => [metric, 'prices']));
+    data.market.rows = pageSymbols.map((symbol) => ({ symbol, metrics }));
+    data.markets = [{ name: scope, market: data.market }];
+    if (!watched) pages.push(offset);
+    return extendPage?.(data, { offset, watched, screener: url.searchParams.get('screener') }) ?? Response.json(data);
+  };
+  const readStrategyPine = Object.assign(async ({ screeners }, { waitForCompletion, allowFormingUpdates, signal }) => {
+    const asOfMs = Date.now();
+    const requested = screeners.find(({ name }) => name === scope).symbols;
+    batches.push({ requested, waitForCompletion, allowFormingUpdates, signal });
+    activeReads += 1;
+    maxActiveReads = Math.max(activeReads, maxActiveReads);
+    try {
+      await Promise.resolve();
+      const columns = Array.from({ length: columnsCount }, (_, index) => {
+        const id = index ? `series-${index}` : 'state';
+        return { id, name: id, timeframe: '1d', reference: { ...rule, plotId: id } };
+      });
+      return { screeners: [{ name: scope, selectionComplete: true, complete: true, columns,
+        rows: requested.map((symbol) => {
+          const value = readValue(symbol, asOfMs);
+          const reading = typeof value === 'number' ? {
+            status: 'ready', value, asOfMs, candleOpenTimeMs: asOfMs - asOfMs % 86_400_000,
+          } : value;
+          return { symbol, indicators: Object.fromEntries(columns.map(({ id }) => [id, reading])) };
+        }) }] };
+    } finally { activeReads -= 1; }
+  }, { isColumnCurrent: (result, column) => result.screeners[0].columns.includes(column) });
+  return { writes, pages, batches, fetchImpl, readStrategyPine, maxActiveReads: () => maxActiveReads };
+}
+
+test('Observation finds the only saved Pine filter match on page five before trimming model input', async () => {
+  const market = pagedPineMarket({
+    selection: (rule) => ({ pineFilters: [{ ...rule, min: 1 }] }),
+    readValue: (symbol) => symbol === 'PAIR404USDT' ? 1 : 0,
+  });
+  const result = await runSessionObserver({
+    origin, agentId, token, fetchImpl: market.fetchImpl, readStrategyPine: market.readStrategyPine,
+    maxCycles: 1, signal: AbortSignal.timeout(4_000),
+    observer: { async decide(input) {
+      const [scope] = input.screeners;
+      assert.deepEqual(scope.rows.map(({ symbol }) => symbol), ['PAIR404USDT']);
+      assert.deepEqual(scope.pineSelection, {
+        marketTotal: 405, candidates: 405, requested: 405, evaluated: 405, matched: 1, complete: true,
+      });
+      assert.equal(input.pine.screeners[0].rows[0].symbol, 'WATCHUSDT');
+      return { ...waitDecision, action: 'open', symbol: 'PAIR404USDT' };
+    } },
+  });
+  assert.equal(result.observations, 1);
+  assert.deepEqual(market.pages.sort((a, b) => a - b), [0, 100, 200, 300, 400]);
+  assert.equal(market.batches[0].requested[0], 'WATCHUSDT');
+  assert.equal(market.batches.flatMap(({ requested }) => requested).length, 406);
+  assert.ok(market.batches.every(({ requested, waitForCompletion, allowFormingUpdates, signal }) =>
+    requested.length <= 32 && waitForCompletion === true && allowFormingUpdates === true && signal instanceof AbortSignal));
+  assert.equal(market.maxActiveReads(), 1);
+  assert.equal(market.writes[0].symbol, 'PAIR404USDT');
+});
+
+test('Observation ranks across the full market before trimming the lowest ranks to the input budget', async () => {
+  const market = pagedPineMarket({
+    selection: (rule) => ({ pineSort: { ...rule, direction: 'desc' } }),
+    readValue: (symbol) => symbol === 'WATCHUSDT' ? -1 : Number(symbol.slice(4, -4)),
+  });
+  const result = await runSessionObserver({
+    origin, agentId, token, fetchImpl: market.fetchImpl, readStrategyPine: market.readStrategyPine,
+    maxCycles: 1, signal: AbortSignal.timeout(4_000),
+    observer: { async decide(input) {
+      const [scope] = input.screeners;
+      assert.equal(scope.rows[0].symbol, 'PAIR404USDT');
+      assert.ok(scope.rows.length < 405);
+      assert.equal(scope.complete, false);
+      assert.equal(scope.pineSelection.complete, true);
+      assert.equal(scope.pineSelection.ranked, 405);
+      assert.deepEqual(scope.inputCoverage, { eligible: 405, returned: scope.rows.length, complete: false });
+      assert.equal(input.watched[0].screeners[0].rows[0].symbol, 'WATCHUSDT');
+      assert.ok(Buffer.byteLength(JSON.stringify(input)) <= 400 * 1024);
+      return waitDecision;
+    } },
+  });
+  assert.equal(result.observations, 1);
+  assert.match(market.writes[0].explanation, /лимит/i);
+});
+
+test('Observation ignores first-page Pine results after the candle rolls during later batches', async (t) => {
+  const old = 1_767_225_599_999;
+  let now = old;
+  t.mock.method(Date, 'now', () => now);
+  const market = pagedPineMarket({
+    marketTotal: 36,
+    selection: (rule) => ({ pineFilters: [{ ...rule, min: 1 }] }),
+    readValue: (symbol) => {
+      if (symbol === 'PAIR0USDT') return 1;
+      if (symbol === 'PAIR31USDT') now += 1;
+      return 0;
+    },
+  });
+  const result = await runSessionObserver({
+    origin, agentId, token, fetchImpl: market.fetchImpl, readStrategyPine: market.readStrategyPine,
+    maxCycles: 1, signal: AbortSignal.timeout(3_000),
+    observer: { async decide(input) {
+      assert.deepEqual(input.screeners[0].rows, []);
+      assert.equal(input.screeners[0].pineSelection.complete, false);
+      return waitDecision;
+    } },
+  });
+  assert.equal(result.observations, 1);
+  assert.equal(market.writes[0].action, 'wait');
+  assert.match(market.writes[0].explanation, /покрытие выборки неполное/i);
+});
+
+test('Observation rejects a late market page from another generation and retries the complete scan', async () => {
+  let proposed = 0;
+  const market = pagedPineMarket({
+    selection: (rule) => ({ pineFilters: [{ ...rule, min: 1 }] }),
+    readValue: (symbol) => symbol === 'PAIR404USDT' ? 1 : 0,
+    extendPage(data, { offset, watched }) {
+      if (watched) return;
+      if (offset === 0) proposed++;
+      if (offset === 400 && proposed === 1) data.market.snapshotId = 'different-generation';
+    },
+  });
+  const result = await runSessionObserver({
+    origin, agentId, token, fetchImpl: market.fetchImpl, readStrategyPine: market.readStrategyPine,
+    maxCycles: 1, signal: AbortSignal.timeout(4_000),
+    observer: { async decide(input) {
+      assert.equal(proposed, 2);
+      assert.deepEqual(input.screeners[0].rows.map(({ symbol }) => symbol), ['PAIR404USDT']);
+      return waitDecision;
+    } },
+  });
+  assert.equal(result.observations, 1);
+  assert.equal(market.batches.flatMap(({ requested }) => requested).length, 406);
+});
+
+test('Observation downgrades an early ready Pine result that exceeds the age limit within the same candle', async (t) => {
+  let now = 1_767_229_200_000;
+  t.mock.method(Date, 'now', () => now);
+  const market = pagedPineMarket({
+    marketTotal: 36,
+    selection: (rule) => ({ pineFilters: [{ ...rule, min: 1 }] }),
+    readValue: (symbol, asOfMs) => {
+      if (symbol === 'PAIR0USDT') return { status: 'ready', value: 1, asOfMs: asOfMs - 89_000,
+        candleOpenTimeMs: asOfMs - asOfMs % 86_400_000 };
+      if (symbol === 'PAIR31USDT') now += 1_001;
+      return 0;
+    },
+  });
+  const result = await runSessionObserver({
+    origin, agentId, token, fetchImpl: market.fetchImpl, readStrategyPine: market.readStrategyPine,
+    maxCycles: 1, signal: AbortSignal.timeout(3_000),
+    observer: { async decide(input) {
+      assert.deepEqual(input.screeners[0].rows, []);
+      assert.equal(input.screeners[0].pineSelection.evaluated, 35);
+      return waitDecision;
+    } },
+  });
+  assert.equal(result.observations, 1);
+  assert.match(market.writes[0].explanation, /35 из 36/);
+});
+
+test('Observation reports Pine payload omissions and withholds omitted Pine-only symbols', async () => {
+  const market = pagedPineMarket({
+    selection: (rule) => ({ pineFilters: [{ ...rule, min: 1 }] }),
+    readValue: () => 1,
+    columnsCount: 8,
+    extendPage(data) { data.market.sources.prices.status = 'stale'; },
+  });
+  const result = await runSessionObserver({
+    origin, agentId, token, fetchImpl: market.fetchImpl, readStrategyPine: market.readStrategyPine,
+    maxCycles: 1, signal: AbortSignal.timeout(4_000),
+    observer: { async decide(input) {
+      const [scope] = input.screeners;
+      const pine = input.pine.screeners[0];
+      assert.equal(scope.pineSelection.complete, true);
+      assert.equal(scope.pineSelection.matched, 405);
+      assert.ok(pine.coverage.inputOmitted > 0);
+      assert.deepEqual(scope.rows.map(({ symbol }) => symbol),
+        pine.rows.filter(({ symbol }) => symbol !== 'WATCHUSDT').map(({ symbol }) => symbol));
+      return { ...waitDecision, action: 'open', symbol: 'PAIR404USDT' };
+    } },
+  });
+  assert.equal(result.observations, 1);
+  assert.equal(market.writes[0].action, 'wait');
+  assert.match(market.writes[0].explanation, /лимит/i);
+});
+
+test('Observation reports a fresh empty market with saved Pine and no Pine rule as checked', async () => {
+  const market = pagedPineMarket({
+    selection: () => ({}), marketTotal: 0, readValue: () => 1,
+    extendPage(data) { data.watchlist = []; },
+  });
+  const result = await runSessionObserver({
+    origin, agentId, token, fetchImpl: market.fetchImpl, readStrategyPine: market.readStrategyPine,
+    maxCycles: 1, signal: AbortSignal.timeout(3_000),
+    observer: { async decide() { assert.fail('an empty market must not reach the model'); } },
+  });
+  assert.equal(result.observations, 1);
+  assert.deepEqual(market.batches, []);
+  assert.match(market.writes[0].explanation, /по фильтрам скринера сейчас нет кандидатов/i);
+});
+
+test('Observation can assess fresh Pine for a watched symbol outside the market screens even without base metrics', async () => {
+  const market = pagedPineMarket({
+    selection: () => ({}), marketTotal: 0, readValue: () => 1,
+    extendPage(data) { data.market.sources.prices.status = 'stale'; },
+  });
+  const result = await runSessionObserver({
+    origin, agentId, token, fetchImpl: market.fetchImpl, readStrategyPine: market.readStrategyPine,
+    maxCycles: 1, signal: AbortSignal.timeout(3_000),
+    observer: { async decide(input) {
+      assert.deepEqual(input.screeners[0].rows, []);
+      assert.deepEqual(input.watched[0].screeners[0].rows, [{ symbol: 'WATCHUSDT', metrics: {} }]);
+      return { ...waitDecision, action: 'open', symbol: 'WATCHUSDT' };
+    } },
+  });
+  assert.equal(result.observations, 1);
+  assert.equal(market.writes[0].symbol, 'WATCHUSDT');
+});
+
+test('Observation pages only named screeners that have rows beyond page one', async () => {
+  const followUps = [];
+  const market = pagedPineMarket({
+    selection: (rule) => ({ pineFilters: [{ ...rule, min: 1 }] }),
+    readValue: (symbol) => symbol === 'PAIR404USDT' ? 1 : 0,
+    extendPage(data, { offset, screener }) {
+      const empty = { ...data.market, snapshotId: 'empty', rows: [], page: { offset: 0, limit: 20, total: 0 } };
+      data.config.screenerConfigs.push({ name: 'Empty market', config: {} });
+      if (screener === null) data.markets.push({ name: 'Empty market', market: empty });
+      if (offset > 0) followUps.push(screener);
+    },
+  });
+  const result = await runSessionObserver({
+    origin, agentId, token, fetchImpl: market.fetchImpl, readStrategyPine: market.readStrategyPine,
+    maxCycles: 1, signal: AbortSignal.timeout(3_000),
+    observer: { async decide(input) {
+      assert.equal(input.screeners[0].pineSelection.complete, true);
+      assert.equal(input.screeners[0].rows[0].symbol, 'PAIR404USDT');
+      assert.equal(input.screeners[1].pineScan.complete, true);
+      return waitDecision;
+    } },
+  });
+  assert.equal(result.observations, 1);
+  assert.deepEqual(followUps, ['Full market', 'Full market', 'Full market', 'Full market']);
+});
+
+test('Observation can publish partial coverage when a late page reaches the market quota', async () => {
+  const market = pagedPineMarket({
+    selection: (rule) => ({ pineFilters: [{ ...rule, min: 1 }] }),
+    readValue: (symbol) => symbol === 'PAIR399USDT' ? 1 : 0,
+    extendPage(_data, { offset }) {
+      if (offset === 400) return new Response(null, { status: 429, headers: { 'Retry-After': '10' } });
+    },
+  });
+  const result = await runSessionObserver({
+    origin, agentId, token, fetchImpl: market.fetchImpl, readStrategyPine: market.readStrategyPine,
+    maxCycles: 1, signal: AbortSignal.timeout(3_000),
+    observer: { async decide(input) {
+      assert.deepEqual(input.screeners[0].rows.map(({ symbol }) => symbol), ['PAIR399USDT']);
+      assert.equal(input.screeners[0].pineSelection.complete, false);
+      return waitDecision;
+    } },
+  });
+  assert.equal(result.observations, 1);
+  assert.match(market.writes[0].explanation, /400 из 405/);
 });

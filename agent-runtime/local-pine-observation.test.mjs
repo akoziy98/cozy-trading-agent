@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { attachLocalPine, collectLocalPine } from './local-pine-observation.mjs';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { attachLocalPine, collectLocalPine, collectStrategyPine } from './local-pine-observation.mjs';
 
 const agentId = 'c288b0f3-e6c9-495f-b1da-9cd45b67112e';
 const bytes = (value) => Buffer.byteLength(JSON.stringify(value));
@@ -215,4 +216,53 @@ test('Pine ranking keeps unranked candidates last and preserves incoming order f
       marketTotal: 4, candidates: 4, evaluated: 4, matched: 4, ranked: 3, complete: false,
     });
   }
+});
+
+test('saved Pine sampling resumes beyond the timed-out batch without losing watched priority', async () => {
+  const input = selection(68, 1);
+  const signal = new AbortController().signal;
+  const calls = [];
+  const [cutOff] = await Promise.all([
+    collectStrategyPine(input, { agentId, signal, timeoutMs: 30, batchTimeoutMs: 1_000,
+      readPine: async ({ screeners }) => {
+        calls.push(screeners[0].symbols);
+        return new Promise(() => {});
+      } }),
+    sleep(50),
+  ]);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0][0], 'WATCHUSDT');
+  assert.equal(calls[0].at(-1), 'S0T30USDT');
+
+  const resumed = await collectStrategyPine(input, { agentId, signal, offset: cutOff.nextOffset,
+    readPine: async ({ screeners }) => {
+      calls.push(screeners[0].symbols);
+      return { screeners: [] };
+    },
+  });
+  assert.deepEqual(calls[1].slice(0, 3), ['WATCHUSDT', 'S0T31USDT', 'S0T32USDT']);
+  assert.ok(calls.slice(1).flat().includes('S0T67USDT'));
+  assert.ok(calls.slice(1).flat().includes('S0T0USDT'));
+  assert.equal(resumed.nextOffset, 0);
+});
+
+test('the same ticker keeps separate saved Pine readings in two named scopes', async () => {
+  const name = ['High', 'Low'];
+  const input = { watchlist: [], screeners: name.map((name) => ({
+    name, rows: [{ symbol: 'SAMEUSDT' }], selection: { pineFilters: [{ ...ruleReference, min: 1 }] },
+    complete: true, total: 1,
+  })) };
+  const collected = await collectStrategyPine(input, {
+    agentId, signal: new AbortController().signal,
+    readPine: async ({ screeners }) => ({ screeners: screeners.map(({ name, symbols }) => ({
+      name, selectionComplete: true, complete: true,
+      columns: [{ id: 'value', name: 'Value', timeframe: '5m', reference: ruleReference }],
+      rows: symbols.map((symbol) => ({ symbol, indicators: { value: {
+        status: 'ready', value: name === 'High' ? 1 : 0, asOfMs: pineTime, candleOpenTimeMs: pineOpen,
+      } } })),
+    })) }),
+  });
+  attachLocalPine(input, collected, 400 * 1024, { nowMs: pineTime, strategySelection: true, applySelection: true });
+  assert.deepEqual(input.screeners.map(({ rows }) => rows.map(({ symbol }) => symbol)), [['SAMEUSDT'], []]);
+  assert.ok(input.screeners.every(({ pineSelection }) => pineSelection.evaluated === 1 && pineSelection.complete));
 });

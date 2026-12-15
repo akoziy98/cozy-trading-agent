@@ -3,7 +3,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { marketScopes, readContextBody } from './agent-market-context.mjs';
 import { isCozyObservationToken, readCozyOrigin } from './cozy-credentials.mjs';
 import { CozyRateLimitError, readCozyRateLimit, retryDelay } from './cozy-rate-limit.mjs';
-import { attachLocalPine, collectLocalPine, hasObservationPineSelection } from './local-pine-observation.mjs';
+import { attachLocalPine, collectLocalPine, collectStrategyPine, hasObservationPineSelection } from './local-pine-observation.mjs';
 import { freshRows } from './runtime.mjs';
 import { uuid } from './state.mjs';
 
@@ -12,6 +12,10 @@ const requestTimeout = 6_000;
 const maxModelInputBytes = 400 * 1024;
 const scanPageSize = 100;
 const maxPages = 3;
+const pageConcurrency = 3;
+const strategyPineInputReserve = 64 * 1024;
+// Match the latest value age accepted by the saved strategy Pine reader.
+const strategyPineMaxValueAgeMs = 90_000;
 const maxWatched = 20;
 const symbolPattern = /^[A-Z0-9]{1,32}USDT$/;
 const actions = ['wait', 'hold', 'open', 'reduce', 'close'];
@@ -65,8 +69,8 @@ function client({ origin, agentId, token, fetchImpl }) {
   };
 }
 
-function windows(context) {
-  return marketScopes(context);
+function windows(context, name) {
+  return marketScopes(context, name);
 }
 
 function localDeadline(at, serverTime) {
@@ -77,55 +81,131 @@ function localDeadline(at, serverTime) {
   return Number.isFinite(reference) ? Date.now() + Math.max(0, target - reference) : target;
 }
 
-async function sampleMarket(cozy, signal) {
+async function sampleMarket(cozy, parentSignal) {
+  const controller = new AbortController();
+  const signal = AbortSignal.any([parentSignal, controller.signal]);
+  try {
+    return await readMarketSample(cozy, signal);
+  } finally {
+    controller.abort();
+  }
+}
+
+async function readMarketSample(cozy, signal) {
   const startedAt = Date.now();
   const first = await cozy.context({ limit: String(scanPageSize) }, signal);
   const context = first;
   const firstWindows = windows(first);
-  const pageSize = first.market.page?.limit;
-  const total = Math.max(...firstWindows.map(({ market }) => market.page?.total ?? market.rows.length));
-  const count = Number.isSafeInteger(pageSize) && pageSize > 0 ? Math.min(maxPages, Math.ceil(total / pageSize)) : 1;
+  const fullScan = Boolean(context.config.customIndicators?.length);
   const watchlist = (context.watchlist ?? []).filter(({ symbol }) => symbolPattern.test(symbol)).slice(0, maxWatched);
   const canBatch = watchlist.length > 0 && context.marketCapabilities?.watchlistBatch === true;
-  const [following, watchFrame] = await Promise.all([
-    Promise.all(Array.from({ length: count - 1 }, (_, index) =>
-      cozy.context({ limit: String(scanPageSize), offset: String((index + 1) * pageSize) }, signal))),
-    canBatch ? cozy.context({ symbols: [...new Set(watchlist.map(({ symbol }) => symbol))].join(',') }, signal) : undefined,
-  ]);
-  function sameGeneration(next) {
+  let retryAt;
+  function marketLimited(error) {
+    if (!fullScan || !(error instanceof CozyRateLimitError)) return false;
+    retryAt = Math.max(retryAt ?? 0, Date.now() + retryDelay(error));
+    return true;
+  }
+  function sameGeneration(next, screener) {
     if (next.revision !== context.revision) throw new Error('Cozy strategy revision changed during a market read');
-    const nextWindows = windows(next);
-    if (nextWindows.some(({ market }, index) => market.snapshotId !== firstWindows[index].market.snapshotId))
+    const nextWindows = windows(next, screener);
+    const expected = screener === undefined ? firstWindows : firstWindows.filter(({ name }) => name === screener);
+    if (nextWindows.length !== expected.length || nextWindows.some(({ name, market }, index) =>
+      name !== expected[index].name || market.snapshotId !== expected[index].market.snapshotId ||
+      (fullScan && (typeof market.snapshotId !== 'string' || !market.snapshotId)))) {
       throw new Error('Cozy market generation changed during a market read');
+    }
     return nextWindows;
   }
-  const pages = [firstWindows, ...following.map(sameGeneration)];
-  const nextRead = localDeadline(context.nextRequestAt, context.serverTime);
+  async function legacyBatches() {
+    const pageSize = first.market.page?.limit;
+    const total = Math.max(...firstWindows.map(({ market }) => market.page?.total ?? market.rows.length));
+    const count = Number.isSafeInteger(pageSize) && pageSize > 0 && Number.isSafeInteger(total) && total >= 0
+      ? Math.min(maxPages, Math.max(1, Math.ceil(total / pageSize))) : 1;
+    const following = await Promise.all(Array.from({ length: count - 1 }, (_, index) =>
+      cozy.context({ limit: String(scanPageSize), offset: String((index + 1) * pageSize) }, signal)
+        .then((next) => sameGeneration(next))));
+    return firstWindows.map(({ market }, index) => {
+      const batches = [market];
+      for (const [pageIndex, page] of following.entries()) {
+        const next = page[index]?.market;
+        if (next?.page?.offset !== pageSize * (pageIndex + 1)) break;
+        batches.push(next);
+      }
+      return batches;
+    });
+  }
+  async function savedPineBatches() {
+    const batches = firstWindows.map(({ market }) => [market]);
+    const timeout = AbortSignal.timeout(requestTimeout * 4);
+    const paging = AbortSignal.any([signal, timeout]);
+    let cursor = 0;
+    async function worker() {
+      while (!retryAt && cursor < firstWindows.length) {
+        const index = cursor++;
+        const { name, market } = firstWindows[index];
+        const { limit, total } = market.page ?? {};
+        if (!Number.isSafeInteger(limit) || limit < 1 || !Number.isSafeInteger(total)) continue;
+        // A scoped request charges for that screener and pages at its actual limit.
+        for (let offset = limit; !retryAt && offset < total; offset += limit) {
+          try {
+            paging.throwIfAborted();
+            const page = await cozy.context({ limit: String(scanPageSize), offset: String(offset),
+              ...(name !== undefined && { screener: name }) }, paging);
+            const [{ market: next }] = sameGeneration(page, name);
+            if (next.page?.offset !== offset || next.page?.total !== total) break;
+            batches[index].push(next);
+          } catch (error) {
+            if (!signal.aborted && (marketLimited(error) || timeout.aborted && error === paging.reason)) return;
+            throw error;
+          }
+        }
+      }
+    }
+    await Promise.all(Array.from({ length: Math.min(pageConcurrency, firstWindows.length) }, worker));
+    return batches;
+  }
+  async function watchContext(query) {
+    try {
+      return await cozy.context(query, signal);
+    } catch (error) {
+      if (!fullScan || signal.aborted || authRejected(error)) throw error;
+      marketLimited(error);
+    }
+  }
+  const [batches, watchFrame] = await Promise.all([
+    fullScan ? savedPineBatches() : legacyBatches(),
+    canBatch ? watchContext({ symbols: [...new Set(watchlist.map(({ symbol }) => symbol))].join(',') }) : undefined,
+  ]);
+  const nextRead = Math.max(localDeadline(context.nextRequestAt, context.serverTime) ?? 0, retryAt ?? 0) || undefined;
   const dueAt = context.sessionObservation?.nextAt;
   const nextWrite = dueAt ? localDeadline(dueAt, context.serverTime) : undefined;
-  const screeners = pages[0].map((firstWindow, index) => {
-    const batches = [firstWindow.market];
-    for (const [pageIndex, page] of pages.slice(1).entries()) {
-      const next = page[index]?.market;
-      if (!next || next.snapshotId !== firstWindow.market.snapshotId ||
-          next.page?.offset !== pageSize * (pageIndex + 1)) break;
-      batches.push(next);
-    }
+  const screeners = firstWindows.map((firstWindow, index) => {
+    const scopeBatches = batches[index];
     const expected = firstWindow.market.page?.total ?? firstWindow.market.rows.length;
-    const seen = new Set(batches.flatMap((market) => market.rows.map(({ symbol }) => symbol)));
+    const rows = scopeBatches.flatMap((market) => market.rows);
+    const seen = new Set(rows.map(({ symbol }) => symbol));
     const { symbols, ...selection } = firstWindow.config ?? {};
-    return { name: firstWindow.name, selection, batches, total: expected, complete: seen.size === expected };
+    const complete = seen.size === expected && (!fullScan || rows.length === seen.size &&
+      scopeBatches.every(({ snapshotStatus }) => snapshotStatus === 'fresh'));
+    return { name: firstWindow.name, selection, batches: scopeBatches, total: expected, complete };
   });
-  const watchWindows = watchFrame ? sameGeneration(watchFrame) : undefined;
-  const watched = watchWindows ? watchlist.map(({ symbol }) => ({
+  function windowsForWatch(frame) {
+    if (!frame) return [];
+    if (!fullScan) return windows(frame);
+    return frame.revision === context.revision ? windows(frame).filter(({ name, market }, index) =>
+      name === firstWindows[index].name && market.snapshotId === firstWindows[index].market.snapshotId) : [];
+  }
+  const watchWindows = watchFrame && !fullScan ? sameGeneration(watchFrame) : windowsForWatch(watchFrame);
+  const watched = canBatch ? watchlist.map(({ symbol }) => ({
     symbol, windows: watchWindows.map((window) => ({
       ...window, market: { ...window.market, rows: window.market.rows.filter((row) => row.symbol === symbol) },
     })),
   })) : await Promise.all(watchlist.map(async ({ symbol }) => {
-    const detail = await cozy.context({ symbol }, signal);
-    return { symbol, windows: detail.revision === context.revision ? windows(detail) : [] };
+    const detail = await watchContext({ symbol });
+    return { symbol, windows: detail?.revision === context.revision ? windowsForWatch(detail) : [] };
   }));
-  return { context, screeners, watchlist, watched, startedAt, sampledAt: Date.now(), nextRead, nextWrite };
+  return { context, screeners, watchlist, watched, startedAt, sampledAt: Date.now(),
+    nextRead: Math.max(nextRead ?? 0, retryAt ?? 0) || undefined, nextWrite };
 }
 
 function dates(market, row) {
@@ -153,7 +233,7 @@ function watchedHistory(symbol, recent, sample) {
   });
 }
 
-function buildModelInput(sample, recent) {
+function buildModelInput(sample, recent, { forPineScan = false } = {}) {
   const elapsed = Math.max(0, Date.now() - sample.startedAt);
   const project = (market) => freshRows(market, elapsed).filter(({ metrics }) => Object.keys(metrics).length);
   const {
@@ -167,21 +247,32 @@ function buildModelInput(sample, recent) {
       name, selection, total,
       complete: complete && (!hasObservationPineSelection(selection) ||
         batches.every(({ snapshotStatus }) => snapshotStatus === 'fresh')),
-      ...dates(batches[0]), rows: batches.flatMap(project),
+      ...dates(batches[0]), rows: forPineScan
+        ? [...new Set(batches.filter(({ snapshotStatus }) => snapshotStatus === 'fresh')
+          .flatMap(({ rows }) => rows.map(({ symbol }) => symbol)).filter((symbol) => symbolPattern.test(symbol)))]
+          .map((symbol) => ({ symbol }))
+        : batches.flatMap(project),
     })),
     watchlist: sample.watchlist,
-    watched: sample.watched.map(({ symbol, windows }) => ({
+    watched: forPineScan ? [] : sample.watched.map(({ symbol, windows }) => ({
       symbol,
       history: watchedHistory(symbol, recent, sample),
       screeners: windows.map(({ name, market }) => ({ name, ...dates(market, market.rows[0]), rows: project(market) })),
     })),
   };
-  const pineSelectionBudget = 160 * input.screeners.filter(({ selection }) => hasObservationPineSelection(selection)).length;
-  while (Buffer.byteLength(JSON.stringify(input)) > maxModelInputBytes - pineSelectionBudget &&
+  return input;
+}
+
+function trimModelInput(input, fullScan = false) {
+  const reserve = fullScan ? strategyPineInputReserve :
+    160 * input.screeners.filter(({ selection }) => hasObservationPineSelection(selection)).length;
+  while (Buffer.byteLength(JSON.stringify(input)) > maxModelInputBytes - reserve &&
     input.screeners.some(({ rows }) => rows.length)) {
     for (const screener of input.screeners) {
       if (!screener.rows.length) continue;
+      const eligible = screener.inputCoverage?.eligible ?? screener.rows.length;
       screener.rows = screener.rows.slice(0, Math.floor(screener.rows.length / 2));
+      if (fullScan) screener.inputCoverage = { eligible, returned: screener.rows.length, complete: false };
       screener.complete = false;
     }
   }
@@ -229,10 +320,12 @@ export async function runSessionObserver({
   let observations = 0;
   let contextTask;
   let analysisTask;
+  let scanningSavedPine = false;
   let latest;
   let recent = [];
   let fatal;
   let turn = new AbortController();
+  let pineOffset = 0;
   const interval = () => (control?.checkIntervalSeconds ?? 10) * 1_000;
 
   function invalidateWork() {
@@ -241,6 +334,7 @@ export async function runSessionObserver({
     latest = undefined;
     recent = [];
     nextRead = 0;
+    pineOffset = 0;
   }
 
   function failed(error, message) {
@@ -271,25 +365,68 @@ export async function runSessionObserver({
   }
 
   async function analyze(sample, version, jobSignal) {
-    let input = buildModelInput(sample, recent);
     const references = sample.context.config.customIndicators;
-    const revision = input.revision;
+    const revision = sample.context.revision;
+    const fullScan = Boolean(references?.length && typeof readStrategyPine === 'function');
+    let input = fullScan ? buildModelInput(sample, recent, { forPineScan: true }) : trimModelInput(buildModelInput(sample, recent));
     if (!references?.length) readStrategyPine?.clear?.();
-    const pineReader = references?.length
-      ? (request, options) => readStrategyPine?.({ ...request, revision, references }, options)
+    const pineReader = fullScan
+      ? (request, options) => readStrategyPine({ ...request, revision, references }, options)
       : references === undefined ? readPine : undefined;
     const usesSelectionRules = input.screeners.some(({ selection }) => hasObservationPineSelection(selection));
     if (pineReader || usesSelectionRules) {
       hasUsedPine = true;
-      const pine = pineReader
-        ? await collectLocalPine(input, { agentId, readPine: pineReader, signal: jobSignal }) : { screeners: [] };
-      if (jobSignal.aborted) return;
-      const isColumnCurrent = usesSelectionRules && references?.length && readStrategyPine?.isColumnCurrent
-        ? (column) => readStrategyPine.isColumnCurrent(pine.response, column) : undefined;
-      // The market can become stale while the optional local process responds.
-      input = buildModelInput(sample, recent);
-      attachLocalPine(input, pine, maxModelInputBytes,
-        { strategySelection: Boolean(references?.length), applySelection: true, isColumnCurrent });
+      if (fullScan) {
+        const pine = await collectStrategyPine(input, { agentId, readPine: pineReader, signal: jobSignal, offset: pineOffset });
+        if (jobSignal.aborted) return;
+        pineOffset = pine.nextOffset;
+        const fresh = buildModelInput(sample, recent);
+        attachLocalPine(input, pine, maxModelInputBytes, {
+          strategySelection: true,
+          applySelection: true,
+          maxValueAgeMs: strategyPineMaxValueAgeMs,
+          isColumnCurrent: readStrategyPine.isColumnCurrent,
+          beforeProject(ready) {
+            for (const [index, screener] of input.screeners.entries()) {
+              const metrics = new Map(fresh.screeners[index].rows.map((row) => [row.symbol, row]));
+              screener.rows = screener.rows.flatMap(({ symbol }) => metrics.has(symbol) ? [metrics.get(symbol)] :
+                ready[index].has(symbol) ? [{ symbol, metrics: {} }] : []);
+            }
+            input.watched = fresh.watched;
+            const readyByScope = new Map(input.screeners.map(({ name }, index) => [name, ready[index]]));
+            for (const [index, watched] of input.watched.entries()) {
+              for (const [scopeIndex, screener] of watched.screeners.entries()) {
+                const market = sample.watched[index].windows[scopeIndex].market;
+                if (!screener.rows.length && market.snapshotStatus === 'fresh' &&
+                    market.rows.some(({ symbol }) => symbol === watched.symbol) &&
+                    readyByScope.get(screener.name)?.has(watched.symbol)) {
+                  screener.rows = [{ symbol: watched.symbol, metrics: {} }];
+                }
+              }
+            }
+            trimModelInput(input, true);
+          },
+        });
+        // A Pine-only row is usable when its reading is present in the prompt.
+        const ready = new Map((input.pine?.screeners ?? []).map(({ name, rows }) => [name,
+          new Set(rows.filter(({ indicators }) => indicators.some(({ status }) => status === 'ready'))
+            .map(({ symbol }) => symbol))]));
+        const scopedRows = [...input.screeners, ...input.watched.flatMap(({ screeners }) => screeners)];
+        for (const screener of scopedRows) {
+          const supplied = screener.rows.filter(({ symbol, metrics }) =>
+            Object.keys(metrics).length > 0 || ready.get(screener.name)?.has(symbol));
+          if (supplied.length < screener.rows.length && Object.hasOwn(screener, 'complete')) screener.complete = false;
+          screener.rows = supplied;
+          if (screener.inputCoverage) screener.inputCoverage.returned = supplied.length;
+        }
+      } else {
+        const pine = pineReader
+          ? await collectLocalPine(input, { agentId, readPine: pineReader, signal: jobSignal }) : { screeners: [] };
+        if (jobSignal.aborted) return;
+        // The market can become stale while the optional local process responds.
+        input = trimModelInput(buildModelInput(sample, recent));
+        attachLocalPine(input, pine, maxModelInputBytes, { strategySelection: Boolean(references?.length), applySelection: true });
+      }
     }
     if (JSON.stringify(input).includes(token)) throw new Error('Observation context contains a credential');
     const rows = [...input.screeners.flatMap(({ rows }) => rows),
@@ -305,11 +442,25 @@ export async function runSessionObserver({
     if (jobSignal.aborted) return;
     // Codex can reprise ready Pine from a previous turn even when the current
     // source is unavailable. Opt-in sessions always keep free text out of Cozy.
-    const incompleteSelection = input.screeners.some(({ pineSelection }) => pineSelection && !pineSelection.complete);
+    const scans = input.screeners.flatMap(({ pineSelection, pineScan }) =>
+      pineSelection ? [pineSelection] : pineScan ? [pineScan] : []);
+    const incompleteSelection = scans.some(({ complete }) => !complete);
+    const reducedInput = input.screeners.some(({ inputCoverage }) => inputCoverage?.complete === false) ||
+      input.pine?.reason === 'input-budget' ||
+      input.pine?.screeners?.some(({ coverage }) => coverage.inputOmitted > 0);
     let safePineExplanation = hasUsedPine ? pineJournalExplanation : undefined;
-    if (usesSelectionRules && !freshlySeen.size) safePineExplanation = emptySelection
+    if (!freshlySeen.size && (usesSelectionRules || fullScan && emptySelection)) safePineExplanation = emptySelection
       ? 'По фильтрам скринера сейчас нет кандидатов.' : 'По фильтрам Pine сейчас нет кандидатов.';
-    if (incompleteSelection) safePineExplanation = partialPineSelection;
+    if (incompleteSelection) {
+      safePineExplanation = partialPineSelection;
+      if (fullScan && scans.some(({ marketTotal }) => marketTotal > 0)) {
+        const checked = scans.reduce((sum, { evaluated, ranked, checked, matched }) =>
+          sum + (checked ?? (evaluated - (ranked === undefined ? 0 : matched - ranked))), 0);
+        const total = scans.reduce((sum, { marketTotal }) => sum + marketTotal, 0);
+        safePineExplanation += ` Проверено: ${checked} из ${total}.`;
+      }
+    }
+    if (reducedInput) safePineExplanation = `${safePineExplanation} Часть результатов не передана модели из-за лимита контекста.`;
     const value = observation(decision, input, freshlySeen, safePineExplanation);
     if (JSON.stringify(value).includes(token)) throw new Error('Observation result contains a credential');
     const asOfMs = Math.min(...sample.screeners.map(({ batches }) => batches[0].asOfMs ?? Infinity));
@@ -354,7 +505,7 @@ export async function runSessionObserver({
       if (control?.enabled) {
         const now = Date.now();
         const jobSignal = AbortSignal.any([signal, turn.signal]);
-        if (now >= Math.max(nextRead, marketRetryAt) && !contextTask) {
+        if (now >= Math.max(nextRead, marketRetryAt) && !contextTask && !scanningSavedPine) {
           nextRead = now + interval();
           contextTask = sampleMarket(cozy, jobSignal).then((sample) => {
             if (!jobSignal.aborted) {
@@ -380,6 +531,7 @@ export async function runSessionObserver({
           const sample = latest;
           latest = undefined;
           if (sample.context.sessionObservation?.enabled) {
+            scanningSavedPine = Boolean(sample.context.config.customIndicators?.length && typeof readStrategyPine === 'function');
             analysisTask = analyze(sample, control.sessionLoop.version, jobSignal).catch((error) => {
               if (jobSignal.aborted) return;
               if (error instanceof CozyRateLimitError) {
@@ -387,7 +539,10 @@ export async function runSessionObserver({
                 return;
               }
               failed(error, 'Codex observation did not finish');
-            }).finally(() => { analysisTask = undefined; });
+            }).finally(() => {
+              analysisTask = undefined;
+              scanningSavedPine = false;
+            });
           }
         }
       }
