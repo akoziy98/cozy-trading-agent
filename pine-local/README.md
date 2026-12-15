@@ -14,6 +14,8 @@ The public repository includes the integration source. Building Pine requires se
 
 The runtime refreshes saved configurations about every 10 seconds. Pine adds values for symbols in the screener selections and for managed positions. A trade entry requires fresh values from every selected plot for that symbol. New entries for a symbol wait while candles are loading or a selected plot is unavailable. The runtime checks protective exits independently.
 
+In Observation, the runtime pages through the market selection and requests Pine in batches. It checks freshness again before applying Pine filters, ranking candidates, and building the model input. The journal reports incomplete data or model input when the scan deadline, candle availability, or context budget limits coverage.
+
 `request.security()` reads candles for the same Bybit instrument on the NLPINFO timeframes `1m`, `5m`, `15m`, `30m`, `1h`, `4h`, and `1d`. When an indicator runs on `4h` or `1d`, the main series includes up to 500 closed candles plus the current candle. The shared candle service handles history and subscriptions. The Pine child process requests candle data through a bounded message interface. If an auxiliary series is corrected or disabled during a calculation, the runtime withholds the stale value even if the candle on the main timeframe stays unchanged.
 
 ## Existing file-based observation setup
@@ -27,7 +29,7 @@ Strategies without a `customIndicators` field can still use an existing `COZY_PI
 
 The process checks saved configurations about every 10 seconds and downloads source code only when it changes. Changes in **My indicators** take effect after they are saved in Cozy, without restarting the process. A disabled plot returns no value. A deleted configuration or loss of access marks the screener selection as incomplete and withholds previous values from the agent.
 
-The process calculates indicators when the agent requests them. By default, it processes up to 40 screener selection and symbol pairs per request. Watchlist symbols go first, and named selections are served in rotation. When the shared computation budget runs out, the process returns completed rows and continues loading data in the background.
+The loopback service calculates the submitted symbol and screener pairs. Existing configurations may set a custom per-read limit. Watchlist symbols go first, and named selections are served in rotation. Quick reads can return the rows completed so far while the service continues warming candles.
 
 The file-based development mode is still available through [`config.example.json`](config.example.json). It reads source code and parameters from disk at startup and requires no `COZY_MCP_TOKEN`. If your configuration uses `sourceFile`, replace that entry with a workspace binding to enable synchronization.
 
