@@ -32,6 +32,26 @@ test('Block 58 normalizes only confirmed Pine output with valid state and price 
   assert.equal(block58Observation({ ...metrics, B58_TOP_5M: 1_980 }), null);
 });
 
+test('a confirmed signal can complete the same bar after an incomplete Pine reading', () => {
+  const incomplete = read(initial(), { zoneState: -1, signal: 0 });
+  assert.equal(decide(incomplete), null);
+  assert.equal(read(incomplete, { at: signalTime - fiveMinutes }), incomplete);
+  assert.equal(read(incomplete, {}, 'replacement'), incomplete);
+
+  const completed = read(incomplete);
+  assert.deepEqual(decide(completed)?.request, { side: 'Buy', price: 2_000 });
+  assert.equal(read(completed, { zoneState: -1, signal: 0 }), completed);
+  assert.equal(read(completed, { signal: -1 }), completed);
+});
+
+test('an incomplete bar can be repaired after recovery but cannot open before the recovery watermark', () => {
+  const incomplete = read(initial(), { zoneState: -1, signal: 0 });
+  const recovered = reduceBlock58(incomplete, { type: 'recovered', at: signalTime + 1 });
+  const completed = read(recovered);
+  assert.equal(completed.observation.zoneState, 1);
+  assert.equal(decide(completed), null);
+});
+
 test('restart rejects downtime signals and admits only a new confirmed close in a verified zone', () => {
   let state = read(initial());
   state = reduceBlock58(state, { type: 'recovered', at: signalTime + 1 });

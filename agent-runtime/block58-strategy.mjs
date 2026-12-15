@@ -58,7 +58,11 @@ function newSide() {
 
 function applyObservation(state, event) {
   const observation = normalizeObservation(event.observation);
-  if (!observation || typeof event.definition !== 'string' || !event.definition || observation.at <= state.observation?.at) return state;
+  if (!observation || typeof event.definition !== 'string' || !event.definition) return state;
+  const previous = state.observation;
+  const repaired = previous?.zoneState === -1 && observation.zoneState !== -1 && observation.at === previous.at &&
+    state.definition === event.definition;
+  if (observation.at <= previous?.at && !repaired) return state;
   const changed = state.definition !== null && state.definition !== event.definition;
   const baselineAfter = changed ? Math.max(state.baselineAfter ?? 0, observation.at) : state.baselineAfter;
   let zone = changed ? null : state.zone;
