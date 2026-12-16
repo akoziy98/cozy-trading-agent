@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { collectDynamicsMarket, createDynamicsHistory } from './dynamics-market.mjs';
+import { collectDynamicsMarket, collectStrategyMarkets, createDynamicsHistory } from './dynamics-market.mjs';
 
 const agentId = 'c288b0f3-e6c9-495f-b1da-9cd45b67112e';
 const revision = 22;
@@ -172,4 +172,25 @@ test('resets the evidence buffer on a revised strategy or changed screener confi
   assert.equal(push(3, { useRevision: revision + 1 }).rows[0].points.length, 2);
   const changed = { ...config, screenerConfigs: [{ name: screener, config: { ...selection, frequencyFeatureBase: '15000' } }] };
   assert.equal(push(4, { useRevision: revision + 1, useConfig: changed }).rows[0].points.length, 1);
+});
+
+test('collects each prepared screener past page one, preserving names and independent page bounds', async () => {
+  const useConfig = { ...config, screenerConfigs: ['Up', 'Down'].map((name) => ({ name, config: selection })) };
+  const requests = [];
+  const readPage = async (request) => {
+    requests.push([request.screener, request.offset]);
+    const rows = Array.from({ length: request.screener === 'Up' ? 101 : 202 }, (_, i) => row(`X${i}USDT`));
+    const page = context({ rows, useConfig, ...request });
+    page.markets[0].name = request.screener;
+    return page;
+  };
+  const result = await collectStrategyMarkets({ agentId, revision, config: useConfig, readPage });
+  assert.equal(result.market, result.markets[0].market);
+  assert.deepEqual(result.markets.map(({ name, market }) => [name, market.rows.length]), [['Up', 101], ['Down', 202]]);
+  assert.deepEqual(requests, [['Up', 0], ['Down', 0], ['Up', 100], ['Down', 100], ['Down', 200]]);
+  await assert.rejects(collectStrategyMarkets({ agentId, revision, config: useConfig, readPage: async (req) => {
+    const page = await readPage(req);
+    if (req.screener === 'Down') page.market.asOfMs++;
+    return page;
+  } }), { code: 'snapshotChanged' });
 });

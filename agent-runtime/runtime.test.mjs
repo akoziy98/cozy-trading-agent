@@ -2225,3 +2225,42 @@ test('a replacement run with a fresh directory honors persisted stop until expli
   await runtime.cycle();
   assert.equal(calls.length, 1);
 });
+
+test('prepared F7 receives all pages of each named scope and avoids partial fallback when a page fails', async (t) => {
+  const { start } = await fixture(t);
+  const { broker, calls } = brokerFixture();
+  const snapshots = [];
+  const { runtime, wire } = await start(agentId, {
+    enforceRisk: true, liveDecisions: true, fullScreener: true, strategyScreeners: true, accountRuleExits: true, broker,
+    async decide({ context, entriesAllowed }) {
+      snapshots.push({ entriesAllowed, lengths: context.markets?.map(({ market }) => market.rows.length) });
+      return { action: 'wait' };
+    },
+  });
+  enableRisk(wire);
+  wire.context = multiScreenerContext(wire.context, wire.context);
+  let broken = false;
+  wire.selectContext = (query) => {
+    const offset = Number(query.get('offset'));
+    const limit = Number(query.get('limit')) || 20;
+    const name = query.get('screener');
+    const total = name === 'Основной' ? 101 : 121;
+    const market = { ...wire.context.market, schemaVersion: 1, snapshotId: 'generation',
+      snapshotStatus: broken && offset > 0 ? 'stale' : 'fresh',
+      rows: Array.from({ length: Math.min(limit, total - offset) }, (_, index) =>
+        ({ ...wire.context.market.rows[0], symbol: `X${index + offset}USDT` })),
+      page: { offset, limit, total, nextOffset: offset + limit < total ? offset + limit : null } };
+    return { ...wire.context, market, markets: [{ name, market }] };
+  };
+  await sync(runtime);
+  await runtime.superviseRisk();
+  await runtime.cycle();
+  assert.deepEqual(snapshots, [{ entriesAllowed: true, lengths: [101, 121] }]);
+  assert.equal(wire.requests.filter((route) => route.startsWith('context?offset=100&limit=100&screener=')).length, 2);
+  broken = true;
+  wire.time = wire.wallElapsed = 1_000;
+  await runtime.superviseRisk();
+  await runtime.cycle();
+  assert.deepEqual(snapshots.at(-1), { entriesAllowed: false, lengths: undefined });
+  assert.deepEqual(calls, []);
+});

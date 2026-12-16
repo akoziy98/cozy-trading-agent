@@ -3,7 +3,7 @@ import { performance } from 'node:perf_hooks';
 import { z } from 'zod';
 import { marketScopes, readContextBody, screenerKey, screenerName } from './agent-market-context.mjs';
 import { uuid } from './state.mjs';
-import { collectDynamicsMarket } from './decisions/dynamics-market.mjs';
+import { collectDynamicsMarket, collectStrategyMarkets } from './decisions/dynamics-market.mjs';
 import { assessPositionRisk, readPositionRiskLimits } from './decisions/position-risk.mjs';
 import { readExecutionSettings } from './execution-settings.mjs';
 import { CozyRateLimitError, readCozyRateLimit, retryDelay } from './cozy-rate-limit.mjs';
@@ -865,7 +865,8 @@ export class AgentRuntime {
     if (this.#adapter.fullScreener === true) {
       const config = await this.#readRuntimeConfig(revision);
       if (!config) return;
-      context = await collectDynamicsMarket({ agentId: this.#agentId, revision, config, readPage: ({ screener, offset, limit }) => {
+      const collect = this.#adapter.strategyScreeners === true ? collectStrategyMarkets : collectDynamicsMarket;
+      context = await collect({ agentId: this.#agentId, revision, config, readPage: ({ screener, offset, limit }) => {
         const query = new URLSearchParams({ offset, limit });
         if (screener !== undefined) query.set('screener', screener);
         return this.#request(`/context?${query}`);

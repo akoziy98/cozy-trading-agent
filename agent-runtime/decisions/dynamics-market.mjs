@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from 'node:util';
-import { marketScopes, screenerName } from '../agent-market-context.mjs';
+import { marketScopes, maxScreeners, screenerName, uniqueNames } from '../agent-market-context.mjs';
 import { hasFreshMarketSnapshot, readMetricFreshness } from './market-freshness.mjs';
 
 const pageSize = 100;
@@ -47,8 +47,28 @@ function validSymbols(rows) {
   return seen.size === rows.length;
 }
 
-export async function collectDynamicsMarket({ readPage, agentId, revision, config, signal }) {
-  const screener = configuredScreener(config);
+export async function collectDynamicsMarket(options) {
+  return collectScope(options, configuredScreener(options.config));
+}
+
+export async function collectStrategyMarkets(options) {
+  const selections = options.config?.screenerConfigs;
+  if (selections === undefined) return collectDynamicsMarket(options);
+  if (!Array.isArray(selections) || !selections.length || selections.length > maxScreeners ||
+      !selections.every((item) => screenerName.safeParse(item?.name).success) || !uniqueNames(selections)) {
+    throw new DynamicsMarketError('unsupportedScreener', 'Не удалось определить сохранённые выборки стратегии.');
+  }
+  // Snapshot IDs may include window-specific generations. Compare the shared processor clock across scopes.
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const contexts = await Promise.all(selections.map(({ name }) => collectScope(options, name)));
+    if (contexts.every(({ market }) => market.asOfMs === contexts[0].market.asOfMs)) {
+      return { ...contexts[0], markets: contexts.flatMap(({ markets }) => markets) };
+    }
+  }
+  throw new DynamicsMarketError('snapshotChanged', 'Выборки получены в разное время. Проверка повторится на следующем цикле.');
+}
+
+async function collectScope({ readPage, agentId, revision, config, signal }, screener) {
   const fetchPage = async (offset) => {
     signal?.throwIfAborted();
     const context = await readPage({ screener, offset, limit: pageSize, signal });

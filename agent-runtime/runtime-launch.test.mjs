@@ -569,3 +569,25 @@ test('legacy scoped runtime token remains available without any profile API requ
   assert.equal((await prepareRuntimeLaunch(f.env, f.inputs)).token, scopedToken);
   assert.deepEqual(f.calls, []);
 });
+
+test('only an opted-in F7 plan requests complete named screeners and forwards column freshness checks', async () => {
+  for (const enabled of [false, true]) {
+    const broker = { environment: 'mainnet', snapshot() {}, submit() {} };
+    const f = fixture({ mode: 'trade', broker, defaults: true });
+    if (enabled) f.strategyPreparation.countertrendEntry = { kind: 'f7', fastIndicatorId: 'fast', slowIndicatorId: 'slow' };
+    const original = f.inputs.loadAdapter;
+    let readPine;
+    f.inputs.loadAdapter = (file, config, options) => {
+      readPine = options.readStrategyPine;
+      return original(file, config);
+    };
+    f.inputs.openStrategyPine = () => Object.assign(async () => {}, {
+      isColumnCurrent: (response, column) => response?.column === column,
+    });
+    const launched = await prepareRuntimeLaunch(f.env, f.inputs);
+    assert.equal(launched.adapter.fullScreener === true, enabled);
+    assert.equal(launched.adapter.strategyScreeners === true, enabled);
+    assert.equal(readPine.isColumnCurrent({ column: 'a' }, 'a'), true);
+    assert.equal(readPine.isColumnCurrent({ column: 'a' }, 'b'), false);
+  }
+});

@@ -219,6 +219,23 @@ function projectRow(market, row, nowMs) {
     observations: Object.fromEntries(observations), sourceTimes } : undefined;
 }
 
+// Apply exactly the market and freshness checks used for entry, before requesting a Pine scan.
+export function selectCountertrendRows(context, nowMs, minEntryDeviationPct, occupied) {
+  return scopes(context).map(({ name, market, selection }) => {
+    const rows = [];
+    for (const raw of market.rows ?? []) {
+      if (occupied.has(raw?.symbol)) continue;
+      const sample = projectRow(market, raw, nowMs);
+      const delta = sample?.metrics.price_delta_per;
+      if (Number.isFinite(sample?.metrics.current_price) && Number.isFinite(delta) &&
+          Math.abs(delta) >= minEntryDeviationPct && Math.abs(delta) <= 1_000_000 && selected(selection, sample)) {
+        rows.push({ symbol: sample.symbol, delta });
+      }
+    }
+    return { name, rows };
+  });
+}
+
 function validDecimals(raw) {
   return typeof raw === 'number' && Number.isFinite(raw) ? raw
     : typeof raw === 'string' && /^-?(?:\d{1,24})(?:\.\d{1,18})?$/.test(raw) && Number.isFinite(Number(raw)) ? Number(raw) : undefined;
@@ -262,7 +279,7 @@ export function createDecisionCore({ lookbackSamples = 6, maxCandidates = 12 } =
       !Number.isSafeInteger(maxCandidates) || maxCandidates < 1 || maxCandidates > 100) throw new RangeError('Invalid decision evidence bounds');
   const history = new Map();
   let revision, owner;
-  return { build({ context, nowMs, account, agentId, workingOrders } = {}) {
+  return { build({ context, nowMs, account, agentId, workingOrders, countertrendCandidates } = {}) {
     const config = context?.config;
     const evidence = { nowMs, samples: new Map(), positions: [], dynamics: false };
     if (!objectValue(config) || !Number.isSafeInteger(nowMs) || nowMs <= 0 || !Number.isSafeInteger(context?.revision) || context.revision < 1 ||
@@ -286,16 +303,18 @@ export function createDecisionCore({ lookbackSamples = 6, maxCandidates = 12 } =
       const rows = [];
       const unique = new Set();
       const supplied = Array.isArray(market.rows) ? market.rows : [];
-      for (const raw of supplied.slice(0, MAX_PAGESIZE)) {
+      for (const raw of countertrendCandidates ? supplied : supplied.slice(0, MAX_PAGESIZE)) {
         if (!SYMBOL.test(raw?.symbol ?? '') || unique.has(raw.symbol)) continue;
         unique.add(raw.symbol);
         const sample = projectRow(market, raw, nowMs);
         if (!sample || !Number.isFinite(sample.metrics.current_price) || (dynamics && !dynamicPresent(sample)) ||
+            (countertrendCandidates && !Number.isFinite(sample.metrics.price_delta_per)) ||
             selection.filters.some(({ metric }) => !Number.isFinite(sample.metrics[metric]))) coverage.unassessed++;
         if (!sample) continue;
-        const covered = selected(selection, sample) && Number.isFinite(sample.metrics.current_price) && (!dynamics || dynamicPresent(sample));
-        if (!covered && !ownedSymbols.has(sample.symbol)) continue;
         const key = scopeKey(name, sample.symbol);
+        const covered = selected(selection, sample) && Number.isFinite(sample.metrics.current_price) && (!dynamics || dynamicPresent(sample)) &&
+          (!countertrendCandidates || (countertrendCandidates.has(key) && Number.isFinite(sample.metrics.price_delta_per)));
+        if (!covered && !ownedSymbols.has(sample.symbol)) continue;
         const points = (history.get(key) ?? []).filter(({ time }) => nowMs - time <= Math.max(30_000, 3 * evidence.intervalMs * lookbackSamples));
         const sampledAt = frameTime(sample, dynamics);
         const scored = { ...sample, time: sampledAt };
@@ -327,8 +346,15 @@ export function createDecisionCore({ lookbackSamples = 6, maxCandidates = 12 } =
       return true;
     };
     for (const window of windows) for (const entry of window.available) if (ownedSymbols.has(entry.sample.symbol)) choose(window, entry);
-    for (let i = 0; i < MAX_PAGESIZE && chosen.size < maxCandidates; i++) {
-      for (const window of windows) if (window.available[i]) choose(window, window.available[i]);
+    if (countertrendCandidates) {
+      const ranked = windows.flatMap((window) => window.available.filter(({ covered }) => covered)
+        .map((entry) => ({ window, entry, symbol: entry.sample.symbol, magnitude: Math.abs(entry.sample.metrics.price_delta_per) })));
+      ranked.sort((a, b) => b.magnitude - a.magnitude || a.symbol.localeCompare(b.symbol));
+      for (const { window, entry } of ranked) if (!choose(window, entry)) break;
+    } else {
+      for (let i = 0; i < MAX_PAGESIZE && chosen.size < maxCandidates; i++) {
+        for (const window of windows) if (window.available[i]) choose(window, window.available[i]);
+      }
     }
     const screeners = windows.map(({ available, market, ...window }) => ({ ...window, ...describeMetrics(market, window.rows),
       coverage: { ...window.coverage, selected: window.rows.length, eligible: available.length,
