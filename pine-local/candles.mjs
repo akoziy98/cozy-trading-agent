@@ -1,9 +1,12 @@
+import { historyDepthFor } from './engine-series.mjs';
+
 // Same public candle contract as frontend-app/src/modules/Candles/candle-api.ts.
 export const candleDurations = Object.freeze({
   '1m': 60_000, '5m': 300_000, '15m': 900_000, '30m': 1_800_000, '1h': 3_600_000,
   '4h': 14_400_000, '1d': 86_400_000,
 });
 const MAX_HISTORY_BYTES = 640 * 1024;
+const MAX_HISTORY_PAGE = 500;
 const MAX_FRAME_BYTES = 5 * 1024 * 1024;
 const MAX_FORMING_SYMBOLS = 2_048;
 const MAX_RECONNECT_MS = 30_000;
@@ -113,10 +116,10 @@ function awaitOwn(promise, signal) {
 }
 
 export function createCandleSource({ origin, fetch: fetchCandle = globalThis.fetch,
-  makeWebSocket = url => new WebSocket(url), now = Date.now, historyDepth = 500,
+  makeWebSocket = url => new WebSocket(url), now = Date.now, historyDepth,
   maxSeries = 256, maxHistoryRequests = 2, reconnectMs = 1_000, historyTimeoutMs = 7_000 } = {}) {
   const base = originUrl(origin);
-  if (!Number.isInteger(historyDepth) || historyDepth < 1 || historyDepth > 500 ||
+  if ((historyDepth !== undefined && (!Number.isInteger(historyDepth) || historyDepth < 1 || historyDepth > MAX_HISTORY_PAGE)) ||
       !Number.isInteger(maxSeries) || maxSeries < 1 || maxSeries > 1_000 ||
       !Number.isInteger(maxHistoryRequests) || maxHistoryRequests < 1 || maxHistoryRequests > 4 ||
       !Number.isInteger(reconnectMs) || reconnectMs < 1 || reconnectMs > MAX_RECONNECT_MS ||
@@ -132,7 +135,7 @@ export function createCandleSource({ origin, fetch: fetchCandle = globalThis.fet
   const currentSlot = step => Math.floor(now() / step) * step;
 
   function trim(series, step, current) {
-    const first = Math.max(0, current - historyDepth * step);
+    const first = Math.max(0, current - series.frame.depth * step);
     for (const open of series.bars.keys()) if (open < first || open > current) series.bars.delete(open);
     for (const open of series.absent) if (open < first || open >= current) series.absent.delete(open);
     if (!series.bars.has(series.forming)) series.forming = undefined;
@@ -176,7 +179,7 @@ export function createCandleSource({ origin, fetch: fetchCandle = globalThis.fet
       if (payload?.timeframe !== frame.timeframe || !object(payload.candles)) return;
       frame.delay = reconnectMs;
       const current = currentSlot(frame.step);
-      const first = Math.max(0, current - historyDepth * frame.step);
+      const first = Math.max(0, current - frame.depth * frame.step);
       if (frame.formingSlot !== current) {
         frame.formingSlot = current;
         frame.forming.clear();
@@ -240,7 +243,8 @@ export function createCandleSource({ origin, fetch: fetchCandle = globalThis.fet
     }
     let frame = frames.get(key.timeframe);
     if (!frame) {
-      frame = { timeframe: key.timeframe, step: candleDurations[key.timeframe], entries: new Map(), forming: new Map(),
+      frame = { timeframe: key.timeframe, step: candleDurations[key.timeframe], depth: historyDepth ?? historyDepthFor(key.timeframe),
+        entries: new Map(), forming: new Map(),
         delay: reconnectMs, connected: false };
       frames.set(key.timeframe, frame);
     }
@@ -256,6 +260,15 @@ export function createCandleSource({ origin, fetch: fetchCandle = globalThis.fet
   }
 
   async function loadHistory(series, range, rangeEnd) {
+    const pageWidth = MAX_HISTORY_PAGE * series.frame.step;
+    for (let end = range.end; end > range.start; end -= pageWidth) {
+      if (series.evicted || lifecycle.signal.aborted) return;
+      const start = Math.max(range.start, end - pageWidth);
+      await loadHistoryPage(series, { start, end }, rangeEnd);
+    }
+  }
+
+  async function loadHistoryPage(series, range, rangeEnd) {
     const { frame, key } = series;
     const url = new URL('/api/candles/history', base);
     url.searchParams.set('timeframe', key.timeframe);
@@ -275,7 +288,8 @@ export function createCandleSource({ origin, fetch: fetchCandle = globalThis.fet
         data.start < range.start || data.end > range.end || data.start > data.end ||
         data.start % frame.step || data.end % frame.step || !object(data.candles)) throw new Error('Invalid candle history response');
     const bars = data.candles[key.symbol];
-    if (!Array.isArray(bars) || bars.length > historyDepth) throw new Error('Invalid candle history series');
+    const slots = (range.end - range.start) / frame.step;
+    if (!Array.isArray(bars) || bars.length > slots) throw new Error('Invalid candle history series');
     const entries = bars.map(raw => readBar(raw, frame.step));
     if (entries.some(entry => !entry?.candle.isClosed || entry.candle.openTime < data.start || entry.candle.openTime >= data.end)) {
       throw new Error('Invalid closed candle history');
@@ -283,7 +297,7 @@ export function createCandleSource({ origin, fetch: fetchCandle = globalThis.fet
     if (series.evicted || lifecycle.signal.aborted) return;
     for (const entry of entries) mergeBar(series, entry);
     const absent = data.confirmed_absent?.[key.symbol];
-    if (Array.isArray(absent)) for (const range of absent.slice(0, historyDepth)) {
+    if (Array.isArray(absent)) for (const range of absent.slice(0, slots)) {
       if (!timestamp(range?.start) || !timestamp(range?.end) || range.start < data.start || range.end > data.end ||
           range.start >= range.end || range.start % frame.step || range.end % frame.step) continue;
       for (let open = range.start; open < range.end; open += frame.step) if (!series.bars.has(open)) series.absent.add(open);
@@ -314,7 +328,7 @@ export function createCandleSource({ origin, fetch: fetchCandle = globalThis.fet
     const { step } = series.frame;
     const windowAt = () => {
       const end = currentSlot(step);
-      return { start: Math.max(0, end - historyDepth * step), end };
+      return { start: Math.max(0, end - series.frame.depth * step), end };
     };
     const wanted = windowAt();
     const missing = missingRange(series, step, wanted.start, wanted.end);
