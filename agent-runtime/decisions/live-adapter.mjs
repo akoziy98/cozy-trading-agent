@@ -5,7 +5,8 @@ import { uuid } from '../state.mjs';
 import { countertrendExit } from './countertrend-exit.mjs';
 import { cozyMarketTools, createCozyMarketTools } from './cozy-market-tools.mjs';
 import { countertrendDecisionInstructions, createDecisionCore, decisionInstructions, decisionOutputSchema, marketDecisionInstructions, readEntryPriceDeviation, recheckDecisionFreshness, rejectEntryRecheck, restingDecisionOutputSchema, validateDecision } from './decision-core.mjs';
-import { compactPreparedDecision, matchesStrategyPreparation, maxPreparedInputBytes, readCountertrendPolicy, readReversalEntryCriteria } from './strategy-preparation.mjs';
+import { readF7Signals, retainConfirmedF7, scanF7Candidates } from './f7-candidates.mjs';
+import { compactPreparedDecision, matchesStrategyPreparation, maxPreparedInputBytes, readCountertrendEntry, readCountertrendPolicy, readReversalEntryCriteria } from './strategy-preparation.mjs';
 
 const liveInstructions = [
   'entriesAllowed is a verified boolean from the runtime. Never recommend open when entriesAllowed is false.',
@@ -51,6 +52,7 @@ const modelDisconnected = wait('Связь с Codex прервалась. Ран
 const modelRecovered = 'Связь с Codex восстановлена. ';
 const entryBlocked = wait('Риск-контроль не разрешил предложенный вход.');
 const reversalDisabled = wait('Вход на разворот не включён в подготовленных правилах стратегии.');
+const scanIncomplete = wait('Не удалось проверить все группы инструментов F7. Новые входы отложены до следующего цикла.');
 const pineUnavailable = wait('Для входа нужны свежие значения всех выбранных кастомных индикаторов.');
 const preparationChanged = wait('Активная ревизия изменилась. Подготовьте новый план стратегии.');
 const preparationTooLarge = wait('Данные для модели превышают лимит 32 КиБ. Уточните метрики и историю в плане.');
@@ -146,18 +148,20 @@ export function createAdapter({ agentId } = {}, {
   const shutdown = new AbortController();
   const prepared = new WeakMap();
   let latestRevision, pending, model, modelWithPine, modelWithRestingLimits, modelChange, closing, lastCountertrendExit;
+  let scanOffset = 0;
   let modelConnectionLost = false;
   let reportModelRecovery = false;
 
-  function build({ context, account, nowMs, workingOrders }) {
+  function build({ context, account, nowMs, workingOrders, countertrendCandidates }) {
     if (shutdown.signal.aborted || context?.agentId !== agentId || !Number.isSafeInteger(context?.revision) || context.revision < 1 ||
         context.config?.mode !== 'trade' || (latestRevision !== undefined && context.revision < latestRevision)) return undefined;
     if (context.revision !== latestRevision) {
       latestRevision = context.revision;
+      scanOffset = 0;
       pending?.abort.abort();
       if (!indicatorRefs(context.config).length) readStrategyPine?.clear?.();
     }
-    try { return core.build({ context, account, agentId, nowMs, workingOrders }); }
+    try { return core.build({ context, account, agentId, nowMs, workingOrders, countertrendCandidates }); }
     catch { return undefined; }
   }
 
@@ -244,7 +248,7 @@ export function createAdapter({ agentId } = {}, {
       const workingOrders = withRestingLimits ? projectWorkingOrders({
         account, environment: context.config.environment, accountAsOfMs, nowMs: at, agentId, manualScopes,
       }) : undefined;
-      const sample = build({ context, account, nowMs: at, workingOrders });
+      let sample = build({ context, account, nowMs: at, workingOrders });
       if (pending) return skipped;
       if (!sample && latestRevision !== context?.revision) return noEvidence;
       if (!context?.config || context.agentId !== agentId || context.config.mode !== 'trade') return noEvidence;
@@ -257,14 +261,17 @@ export function createAdapter({ agentId } = {}, {
         const exit = planAccountExit({ context, account, accountAsOfMs, manualScopes, policy: countertrend, signal, at });
         if (exit) return exit;
       }
-      if (!sample?.input) return noEvidence;
+      const pair = readCountertrendEntry(strategyPreparation, context.config);
+      if (!sample?.input && !pair) return noEvidence;
+      if (pair && !entriesAllowed && !workingOrders?.length) return entryBlocked;
       const plannedReversal = readReversalEntryCriteria(strategyPreparation, context.config);
       const reversalEntryCriteria = plannedReversal && sample.input.config.entryCriteria?.includes(plannedReversal)
         ? plannedReversal : undefined;
-      const evidence = { ...sample.evidence, allowReversal: Boolean(reversalEntryCriteria) };
+      let evidence, allowEntry;
       const references = indicatorRefs(context.config);
       const withPine = references.length > 0;
-      const allowEntry = entriesAllowed === true && sample.evidence.samples.size > 0;
+      const readPine = (request, options) => readStrategyPine?.({ ...request, revision, references }, options);
+      const isColumnCurrent = (response, column) => readStrategyPine?.isColumnCurrent?.(response, column) === true;
       const turn = { abort: new AbortController() };
       let turnSignal;
       try { turnSignal = AbortSignal.any([shutdown.signal, turn.abort.signal, ...(signal ? [signal] : [])]); }
@@ -273,24 +280,56 @@ export function createAdapter({ agentId } = {}, {
       let transport;
       const task = (async () => {
         if (turnSignal.aborted) return undefined;
+        let scan;
+        if (pair) {
+          const occupied = new Set((account?.positions ?? [])
+            .filter(({ size }) => size !== 0 && !/^0+(?:\.0+)?$/u.test(size)).map(({ symbol }) => symbol));
+          scan = entriesAllowed === true ? await scanF7Candidates({ context, occupied, now, agentId, signal: turnSignal,
+            minEntryDeviationPct: countertrend.minEntryDeviationPct, readPine, pair, maxAgeMs: maxPineValueAgeMs,
+            isColumnCurrent, offset: scanOffset }) : { candidates: new Map(), coverage: new Map(), nextOffset: 0 };
+          if (turnSignal.aborted) return undefined;
+          scanOffset = scan.nextOffset;
+          if (scanOffset && !workingOrders?.length) return { failure: scanIncomplete };
+          if (scanOffset) scan.candidates.clear();
+          sample = build({ context, account, nowMs: now(), workingOrders, countertrendCandidates: scan.candidates });
+          if (!sample?.input) return { failure: noEvidence };
+          for (const screener of sample.input.screeners) {
+            screener.pineScan = scan.coverage.get(screener.name);
+            if (!screener.pineScan?.complete) screener.coverage.candidatesComplete = false;
+          }
+        }
+        evidence = { ...sample.evidence, allowReversal: Boolean(reversalEntryCriteria) };
+        allowEntry = entriesAllowed === true && sample.evidence.samples.size > 0;
         // The projection carries verified scope and order references without account credentials or arbitrary state.
         const fullInput = { ...sample.input, entriesAllowed: allowEntry, ...(reversalEntryCriteria && { reversalEntryCriteria }) };
         const modelInput = strategyPreparation ? compactPreparedDecision(fullInput, strategyPreparation) : fullInput;
         if (!modelInput) return { failure: preparationTooLarge };
-        let receipt;
+        let receipt, confirmed;
         if (withPine && sample.evidence.samples.size) {
           const pineInput = { ...modelInput, watchlist: modelInput.positions };
           const collected = await collectLocalPine(pineInput, { agentId, signal: turnSignal,
-            readPine: (request, options) => readStrategyPine?.({ ...request, revision, references }, options),
+            readPine: pair ? (request, options) => readPine(request, { ...options, waitForCompletion: true }) : readPine,
           });
+          receipt = collected.response;
           attachLocalPine(pineInput, collected, strategyPreparation ? maxPreparedInputBytes : maxModelInputBytes, {
             nowMs: now(), maxValueAgeMs: maxPineValueAgeMs, strategySelection: true,
           });
           modelInput.pine = pineInput.pine ?? { status: 'unavailable' };
-          const hasPineCandidate = modelInput.screeners.some(({ name, rows }) =>
+          if (pair) {
+            // A broad observation can tolerate forming-bar updates. Only a separate strict receipt authorizes entry.
+            const strict = readStrategyPine?.isCurrent?.(receipt) === true ?
+              readF7Signals(collected, { pair, nowMs: now(), maxAgeMs: maxPineValueAgeMs, isColumnCurrent }) : new Map();
+            confirmed = new Set();
+            for (const { name, rows } of modelInput.screeners) for (const { symbol } of rows) {
+              const id = decisionScope(name, symbol);
+              if (scan.candidates.has(id) && strict.get(id) === scan.candidates.get(id) &&
+                  readyPineRow(modelInput.pine, name, symbol)) confirmed.add(id);
+            }
+            retainConfirmedF7(modelInput, fullInput, confirmed);
+          }
+          const hasPineCandidate = confirmed ? confirmed.size > 0 : modelInput.screeners.some(({ name, rows }) =>
             rows.some(({ symbol }) => readyPineRow(modelInput.pine, name, symbol)));
           modelInput.entriesAllowed = allowEntry && hasPineCandidate;
-          receipt = collected.response;
         }
         if (strategyPreparation) {
           if (!modelInput.entriesAllowed && !modelInput.positions.length && !modelInput.workingOrders?.length) {
@@ -323,7 +362,7 @@ export function createAdapter({ agentId } = {}, {
             readMarket(name, args, { signal: toolSignal ? AbortSignal.any([toolSignal, turnSignal]) : turnSignal });
         }
         const raw = await transport.decide(modelInput, turnSignal, { onModelStart, onModelUsage, ...(onToolCall && { onToolCall }) });
-        return { raw, decisionAtMs: now(), pine: modelInput.pine, receipt, disclosedMetrics };
+        return { raw, decisionAtMs: now(), pine: modelInput.pine, receipt, confirmed, disclosedMetrics };
       })().catch((error) => {
         if (transport && error?.code === 'CODEX_SESSION_CLOSED') modelConnectionLost = true;
         return { failure: modelFailures.get(error?.code) ?? noResponse };
@@ -352,6 +391,9 @@ export function createAdapter({ agentId } = {}, {
         if (!checked.requiredMetrics.includes('price_delta_per')) checked.requiredMetrics.push('price_delta_per');
       }
       let pine;
+      if (pair && checked.action === 'open' && !outcome.confirmed?.has(decisionScope(checked.screener, checked.symbol))) {
+        return pineUnavailable;
+      }
       if (checked.action === 'open' && withPine) {
         const row = readyPineRow(outcome.pine, checked.screener, checked.symbol);
         if (!row) return pineUnavailable;

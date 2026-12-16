@@ -162,7 +162,7 @@ export function isCurrentPineCandle(timeframe, candleOpenTimeMs, now) {
   return candleOpenTimeMs === Math.floor(now / width) * width;
 }
 
-function cellFor({ id, timeframe }, entry, now, maxValueAgeMs) {
+export function cellFor({ id, timeframe }, entry, now, maxValueAgeMs) {
   const at = (value) => Number.isSafeInteger(value) && value >= 0 && value <= now;
   const asOfMs = at(entry?.asOfMs) ? entry.asOfMs : undefined;
   const candleOpenTimeMs = at(entry?.candleOpenTimeMs) ? entry.candleOpenTimeMs : undefined;

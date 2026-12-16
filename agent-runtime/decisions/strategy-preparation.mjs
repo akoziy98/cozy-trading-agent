@@ -11,10 +11,14 @@ const metric = z.string().regex(/^[A-Za-z][A-Za-z0-9_]{0,63}$/u);
 const parameterName = z.string().min(1).max(64);
 const duration = z.number().int().min(1).max(2_592_000);
 const entryCriteriaExcerpt = z.string().trim().min(1).max(8_000).refine((value) => !value.includes('\0'));
+const indicatorId = z.string().min(1).max(200);
 const specSchema = z.strictObject({
   metrics: z.array(metric).min(1).max(32).refine((metrics) => new Set(metrics).size === metrics.length),
   historySamples: z.number().int().min(0).max(6),
   reversalEntryCriteria: entryCriteriaExcerpt.optional(),
+  countertrendEntry: z.strictObject({
+    kind: z.literal('f7'), fastIndicatorId: indicatorId, slowIndicatorId: indicatorId,
+  }).optional(),
   countertrendExit: z.strictObject({
     stopAfterSeconds: duration, profitableAfterSeconds: duration,
     minEntryParameter: parameterName, recoveryParameter: parameterName,
@@ -85,11 +89,31 @@ export function readCountertrendPolicy(plan, config) {
     takeProfitRecoveryPct: parameter(recoveryParameter, 100) };
 }
 
+export function readCountertrendEntry(plan, config) {
+  if (!plan?.countertrendEntry) return undefined;
+  if (!plan.countertrendExit || plan.strategyState || plan.reversalEntryCriteria) {
+    throw new Error('F7 requires countertrendExit without a separate reversal or strategy state policy.');
+  }
+  const { fastIndicatorId, slowIndicatorId } = plan.countertrendEntry;
+  const refs = config.customIndicators;
+  if (!Array.isArray(refs) || refs.length !== 2 || fastIndicatorId === slowIndicatorId) {
+    throw new Error('F7 requires two distinct selected indicators.');
+  }
+  return [fastIndicatorId, slowIndicatorId].map((indicatorId, index) => {
+    const matches = refs.filter((item) => item?.indicatorId === indicatorId);
+    if (matches.length !== 1 || !z.uuid().safeParse(matches[0].workspaceId).success) {
+      throw new Error('F7 requires both indicator IDs in the active strategy.');
+    }
+    return { workspaceId: matches[0].workspaceId.toLowerCase(), indicatorId, timeframe: index ? '1h' : '5m' };
+  });
+}
+
 export function buildStrategyPreparation(spec, target) {
   const { agentId, revision, config } = targetSchema.parse(target);
   const settings = specSchema.parse(spec);
   if (settings.strategyState && (settings.countertrendExit || settings.reversalEntryCriteria))
     throw new Error('Block 58 has its own entry and exit rules. Use its strategy state without other execution policies.');
+  readCountertrendEntry(settings, config);
   readReversalEntryCriteria(settings, config);
   readCountertrendPolicy(settings, config);
   return { schemaVersion: 1, agentId, revision, configHash: configHash(config), ...settings };
@@ -106,8 +130,10 @@ export async function loadStrategyPreparation(path, target) {
   if (!matchesStrategyPreparation(plan, target)) {
     throw new Error('The strategy plan does not match the active revision. Review and prepare that revision first.');
   }
+  readCountertrendEntry(plan, target.config);
   readReversalEntryCriteria(plan, target.config);
   readCountertrendPolicy(plan, target.config);
+  if (plan.countertrendEntry) Object.freeze(plan.countertrendEntry);
   if (plan.countertrendExit) Object.freeze(plan.countertrendExit);
   if (plan.strategyState) Object.freeze(plan.strategyState);
   Object.freeze(plan.metrics);

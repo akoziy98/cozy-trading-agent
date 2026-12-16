@@ -69,6 +69,22 @@ Evaluate F7 and signed price deviation using the active strategy criteria. The m
 
 For a strategy that exits based on the entry deviation, add `countertrendExit` to the specification. Include `current_price` and `price_delta_per` in `metrics`. `minEntryParameter` and `recoveryParameter` refer to numeric parameters in the active strategy. `stopAfterSeconds` and `profitableAfterSeconds` set position age thresholds for the scenario stop and the time-based profitable exit. The runtime ties the original deviation to the confirmed fill and checks it against the entry price on each cycle, including entries with `setup: null`. USDT and holding-time risk limits apply independently.
 
+**Optional two-timeframe F7 scan.** When the strategy uses this rule, add `countertrendEntry` to the specification. Replace both IDs with the two indicators selected in the active revision and check the exit settings against the strategy.
+
+```json
+{
+  "metrics": ["current_price", "price_delta_per", "quote_volume", "market_din"],
+  "historySamples": 0,
+  "countertrendEntry": {"kind":"f7", "fastIndicatorId":"ID_5M", "slowIndicatorId":"ID_1H"},
+  "countertrendExit": {
+    "minEntryParameter":"MinEntryDeviationPct", "recoveryParameter":"RecoveryTargetPct",
+    "stopAfterSeconds":3600, "profitableAfterSeconds":86400
+  }
+}
+```
+
+The runtime reads every page of each saved screener and checks the filters and fresh price deviation before limiting the model input. Both `F7` plots must read `+1` for a long at or below the negative threshold, or `-1` for a short at or above the positive threshold. The threshold comes from `countertrendExit.minEntryParameter`. Account exits take priority. Owned rows come first in the 12-row input, followed by eligible unoccupied symbols ranked by absolute deviation, then ticker. A failed page or interrupted scan defers entries. Missing or stale Pine values exclude that candidate. The runtime reads the selected signals again in strict mode and verifies their freshness before submission.
+
 For a live launch, pass the required absolute path to the prepared plan. This command can send real orders.
 
 ```sh

@@ -282,6 +282,7 @@ export async function prepareRuntimeLaunch(env = process.env, {
     const defaultPath = target?.mode === 'trade' && !connectionCheck ? liveAdapter : waitAdapter;
     const readStrategyPine = (...args) => strategyPine?.(...args);
     readStrategyPine.isCurrent = (...args) => strategyPine?.isCurrent(...args) === true;
+    readStrategyPine.isColumnCurrent = (...args) => strategyPine?.isColumnCurrent?.(...args) === true;
     readStrategyPine.fingerprint = (...args) => strategyPine?.fingerprint?.(...args);
     readStrategyPine.clear = () => strategyPine?.clear();
     readStrategyPine.close = () => strategyPine?.close();
@@ -422,6 +423,7 @@ export async function prepareRuntimeLaunch(env = process.env, {
             ...(recovery && { recovery }),
             ...(builtinTrading && { strategyPine: true }),
             ...(dynamicsRules && { fullScreener: true }),
+            ...(builtinTrading && strategyPreparation?.countertrendEntry && { fullScreener: true, strategyScreeners: true }),
             ...(accountRuleExits && { accountRuleExits: true,
               revalidateAccountExit: decisionAdapter.revalidateAccountExit.bind(decisionAdapter) }),
             ...(decisionAdapter.liveDecisions === true && { liveDecisions: true,
