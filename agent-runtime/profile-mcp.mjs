@@ -25,19 +25,33 @@ const pineCatalogMetadata = z.object({
     screenerPlotIds: z.array(pineIdentifier).max(200).nullable(),
   })),
 });
+const marketSymbol = z.string().regex(/^[A-Z0-9]{1,32}USDT$/);
 const marketSelection = z.strictObject({ agentId, screener: screenerName.optional(),
-  symbol: z.string().regex(/^[A-Z0-9]{1,32}USDT$/).optional(), offset: z.number().int().nonnegative().optional(),
+  symbol: marketSymbol.optional(), offset: z.number().int().nonnegative().optional(),
   limit: z.number().int().min(1).max(100).optional() }).refine(
   ({ symbol, offset, limit }) => symbol === undefined || (offset === undefined && limit === undefined),
   'Use either a symbol or paging.',
 );
 const readOnly = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true };
+const maxHistoryPoints = 200;
+const count = z.int().nonnegative();
+const volume = z.number().nonnegative();
+const intervals = [1, 5, 15, 30, 60, 120, 240, 360, 480, 720, 1440].map(minutes => minutes * 60_000);
+const historyRange = { symbol: marketSymbol, intervalMs: z.literal(intervals), startTimeMs: count, endTimeMs: count };
+const frequencyPoint = z.strictObject({ T: count, n_peaks: count, market_din: count, time_delta_real: count,
+  n_buy: count, n_sell: count, vol_buy: volume, vol_sell: volume, delta_mp: z.number() })
+  .refine(row => row.market_din === row.n_peaks);
+const liquidationPoint = z.strictObject({ T: count, Q_buy: volume, Q_sell: volume });
+
+function alignedPoints({ startTimeMs, endTimeMs, intervalMs }) {
+  return Math.floor(endTimeMs / intervalMs) - Math.ceil(startTimeMs / intervalMs) + 1;
+}
 
 class ProfileRequestError extends Error {}
 
 function profileEndpoint(origin, token) {
   if (!isCozyProfileToken(token)) throw new Error('Invalid Cozy account connection');
-  return `${readCozyOrigin(origin)}/api/users/v1/agents`;
+  return `${readCozyOrigin(origin)}/api/users/v1`;
 }
 
 function summarizeAgent(agent) {
@@ -58,17 +72,18 @@ export function createCozyProfileServer({ origin, token, fetchImpl = fetch }) {
       'This MCP cannot issue credentials, approve algorithms, sign Bybit requests or submit orders.',
   });
 
-  async function request(signal, path, { method = 'GET', body, expectedRevision } = {}) {
+  async function request(signal, path, { method = 'GET', body, expectedRevision, history = false } = {}) {
     const data = body === undefined ? undefined : JSON.stringify(body);
     if (data?.includes(token)) throw new ProfileRequestError('Remove credentials from the Cozy request.');
-    const response = await fetchImpl(endpoint + path, {
+    const resource = history ? '/agent-market/history' : '/agents';
+    const response = await fetchImpl(endpoint + resource + path, {
       method, redirect: 'error', cache: 'no-store', signal: AbortSignal.any([signal, AbortSignal.timeout(8_000)]),
       headers: { Authorization: `Bearer ${token}`, Accept: 'application/json',
         ...(data !== undefined && { 'Content-Type': 'application/json' }),
         ...(expectedRevision !== undefined && { 'If-Match': `"${expectedRevision}"` }) },
       ...(data !== undefined && { body: data }),
     });
-    if (response.status === 429) throw await readCozyRateLimit(response, path.includes('/market-context') ? 'market' : 'api');
+    if (response.status === 429) throw await readCozyRateLimit(response, history || path.includes('/market-context') ? 'market' : 'api');
     if (!response.ok) {
       await response.body?.cancel().catch(() => undefined);
       if (response.status === 401 || response.status === 403) throw new ProfileRequestError('Cozy rejected the account credential or this action.');
@@ -97,6 +112,36 @@ export function createCozyProfileServer({ origin, token, fetchImpl = fetch }) {
       }
     });
   }
+
+  function historyTool(name, description, route, window, point, extra = {}) {
+    const fields = { ...historyRange, ...window };
+    const input = z.strictObject(fields).refine(
+      range => range.startTimeMs <= range.endTimeMs && alignedPoints(range) <= maxHistoryPoints,
+      'Use an inclusive time range with at most 200 aligned points.',
+    );
+    const output = z.strictObject({ ...fields, ...extra, expectedPoints: count, missingPoints: count,
+      rows: z.array(point).max(maxHistoryPoints) });
+    tool(name, description, input, async (range, signal) => {
+      const result = await request(signal, `/${route}?${new URLSearchParams(range)}`, { history: true });
+      const parsed = output.safeParse(result);
+      if (!parsed.success || Object.keys(range).some(key => result[key] !== range[key]) ||
+          result.expectedPoints !== alignedPoints(range) || result.missingPoints !== result.expectedPoints - result.rows.length ||
+          result.rows.some(({ T }, i, rows) => T < range.startTimeMs || T > range.endTimeMs ||
+            T % range.intervalMs !== 0 || (i > 0 && T <= rows[i - 1].T))) {
+        throw new ProfileRequestError('Cozy returned invalid market history.');
+      }
+      return parsed.data;
+    }, true);
+  }
+
+  historyTool('cozy_frequency_history',
+    'Read Market Dynamic (market_din) for one USDT symbol. Use integer milliseconds and inclusive UTC bounds, up to 200 aligned points. Missing rows are unknown.',
+    'frequency', { lookbackMs: z.literal([10, 30, 60, 120, 180, 240, 300, 600, 900, 1800, 3600].map(s => s * 1000)) },
+    frequencyPoint);
+  historyTool('cozy_liquidation_history',
+    'Read rolling liquidation totals by side and coverageStartMs for one USDT symbol. Use integer milliseconds and inclusive UTC bounds, up to 200 aligned points.',
+    'liquidations', { rollingPeriodMs: z.literal([...intervals, 7 * 86_400_000]) },
+    liquidationPoint, { coverageStartMs: count.nullable() });
 
   tool('cozy_list_agents', 'List algorithms in the connected Cozy account, with compact strategy and approval status.',
     z.strictObject({}), async (_, signal) => {

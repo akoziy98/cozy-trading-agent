@@ -70,3 +70,16 @@ These HTTP paths go through the Cozy gateway and use the authenticated terminal 
 The profile MCP leaves starting local processes to the operator. Use the same token for the observation loop and the separate executor. Connect Bybit through the existing **Profile → Bybit** form. Only the confirmed trading runtime gets the saved connection. The profile MCP cannot access exchange secrets. The user does not need to re-enter them for the runtime. [Exchange connection](trading.md)
 
 If the strategy needs Pine columns, find the workspace using `cozy_read_workspace_layouts` and the indicator using `cozy_list_workspace_pine_indicators`. To link them locally, use the workspace, indicator, and selected output IDs. The runtime gets the code and parameters from that link. [Set up local Pine](../pine-local/README.md)
+
+## Read market history for a backtest
+
+Use the **profile** MCP with the account token. Both tools are read-only and use the configured `COZY_API_ORIGIN`. The observation MCP does not expose them. No algorithm ID, cookies, or exchange keys are required.
+
+| Tool and REST route | Extra argument | What to check |
+| --- | --- | --- |
+| `cozy_frequency_history` · `GET /api/users/v1/agent-market/history/frequency` | `lookbackMs` for a window of 10, 30, 60, 120, 180, 240, 300, 600, 900, 1800, or 3600 seconds | `market_din` equals `n_peaks`. A reported zero is a valid observation. |
+| `cozy_liquidation_history` · `GET /api/users/v1/agent-market/history/liquidations` | `rollingPeriodMs` for any supported interval or seven days | Check `Q_buy`, `Q_sell`, and `coverageStartMs`. A null coverage start means the service could not establish coverage. |
+
+Pass one uppercase `symbol` such as `BTCUSDT`, an `intervalMs` of 1, 5, 15, 30, 60, 120, 240, 360, 480, 720, or 1440 minutes, and inclusive UTC timestamps `startTimeMs` and `endTimeMs`. **Send all times and windows as integer milliseconds**. For example, use `intervalMs = 60000` and `lookbackMs = 180000` for a three-minute window sampled every minute.
+
+MCP accepts up to 200 aligned timestamps per request and REST accepts 5,000. For 200 points, end on a closed interval and set `startTimeMs = endTimeMs - 199 * intervalMs`. Start the next page one interval later than the previous end. Compare `expectedPoints` and `missingPoints` and join `rows` to candles by `T`. Leave gaps unknown. After HTTP 429, wait until the MCP error’s `retryAt` or follow the REST `Retry-After` header.
