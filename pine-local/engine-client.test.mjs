@@ -97,17 +97,18 @@ test('a stuck engine is terminated, errors are safe, and the next request can st
   });
 });
 
-test('allows an additional forming candle only for the new long intervals', async () => {
+test('bounds primary candle history by the screener timeframe including its forming tail', async () => {
   await fixture(async (folder) => {
     const bundlePath = join(folder, 'test.cjs');
     await writeFile(bundlePath, fakeBundle);
     const client = createPineEngine({ bundlePath });
-    const candles = Array.from({ length: 501 }, (_, i) => candle(i, 100, 0, i < 500));
     try {
-      assert.equal((await client.evaluate(evaluation(candles, source, '4h'))).status, 'ready');
-      assert.equal((await client.evaluate(evaluation(candles, source, '1d'))).status, 'ready');
-      await assert.rejects(client.evaluate(evaluation(candles)), { code: 'PINE_ENGINE_INPUT' });
-      await assert.rejects(client.evaluate(evaluation([...candles, candle(501, 100)], source, '1d')), { code: 'PINE_ENGINE_INPUT' });
+      for (const [timeframe, limit] of [['1m', 1441], ['5m', 1001], ['15m', 500], ['4h', 501], ['1d', 501]]) {
+        const candles = Array.from({ length: limit }, (_, i) => candle(i, 100, 0, i < limit - 1));
+        assert.equal((await client.evaluate(evaluation(candles, source, timeframe))).status, 'ready');
+        const tooMany = evaluation([...candles, candle(limit, 100)], source, timeframe);
+        await assert.rejects(client.evaluate(tooMany), { code: 'PINE_ENGINE_INPUT' });
+      }
     } finally { await client.close(); }
   });
 });
@@ -247,7 +248,7 @@ test('auxiliary IPC supplies only the active job and a second evaluation reads r
   });
 });
 
-test('auxiliary IPC carries 500 closed candles and the forming candle only for long intervals', async () => {
+test('auxiliary IPC accepts each screener history window and rejects oversized requests', async () => {
   await fixture(async (folder) => {
     const bundlePath = join(folder, 'mtf.cjs');
     await writeFile(bundlePath, fakeBundle.replace(
@@ -262,17 +263,17 @@ test('auxiliary IPC carries 500 closed candles and the forming candle only for l
     const read = (timeframe, limit) => client.evaluate(evaluation([candle(0, 10)], JSON.stringify([timeframe, limit])), {
       resolveSeries: async ({ series: requested }) => ({
         key: requested,
-        candles: Array.from({ length: 501 }, (_, i) => candle(i, 100, 0, i < 500)),
+        candles: Array.from({ length: limit }, (_, i) => candle(i, 100, 0, i < limit - 1)),
         historyComplete: true,
       }),
     });
     try {
-      for (const timeframe of ['4h', '1d']) {
-        const result = await read(timeframe, 501);
-        assert.equal(result.plots[0].points[0].value, 501);
+      for (const [timeframe, limit] of [['1m', 1441], ['5m', 1001], ['4h', 501], ['1d', 501]]) {
+        const result = await read(timeframe, limit);
+        assert.equal(result.plots[0].points[0].value, limit);
+        await assert.rejects(read(timeframe, limit + 1), { code: 'PINE_ENGINE_RUNTIME' });
       }
       await assert.rejects(read('1h', 501), { code: 'PINE_ENGINE_RUNTIME' });
-      await assert.rejects(read('1d', 502), { code: 'PINE_ENGINE_RUNTIME' });
     } finally { await client.close(); }
   });
 });

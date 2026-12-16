@@ -1,5 +1,13 @@
-// IPC transport limits, with one extra row for the forming long-interval candle.
-export const candleSnapshotLimit = (timeframe) => timeframe === '4h' || timeframe === '1d' ? 501 : 500;
+// Match the screener's candleHistoryDepths and keepsSeparateFormingCandle.
+export const historyDepthFor = (timeframe) => {
+  if (timeframe === '1m') return 1440;
+  if (timeframe === '5m') return 1000;
+  return 500;
+};
+export const candleSnapshotLimit = (timeframe) => {
+  const depth = historyDepthFor(timeframe);
+  return depth + Number(depth > 500 || timeframe === '4h' || timeframe === '1d');
+};
 export const maxAuxiliaryInFlight = 8;
 export const maxAuxiliaryBytes = 4 * 1024 * 1024;
 export const auxiliaryTimeoutMs = 2_500;

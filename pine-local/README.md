@@ -18,7 +18,7 @@ In Observation, the runtime pages through the market selection and requests Pine
 
 A newer tick in the same open candle can coexist with a sampled observation. A changed closed candle, a reconnect, or a new candle invalidates that sample. Trading uses strict snapshot checks.
 
-`request.security()` reads candles for the same Bybit instrument on the NLPINFO timeframes `1m`, `5m`, `15m`, `30m`, `1h`, `4h`, and `1d`. When an indicator runs on `4h` or `1d`, the main series includes up to 500 closed candles plus the current candle. The shared candle service handles history and subscriptions. The Pine child process requests candle data through a bounded message interface. If an auxiliary series is corrected or disabled during a calculation, the runtime withholds the stale value even if the candle on the main timeframe stays unchanged.
+`request.security()` reads candles for the same Bybit instrument on the NLPINFO timeframes `1m`, `5m`, `15m`, `30m`, `1h`, `4h`, and `1d`. The local cache loads up to 1,440 closed candles for `1m`, 1,000 for `5m`, and 500 for other timeframes in pages of up to 500. The screener keeps a separate forming candle on `1m`, `5m`, `4h`, and `1d`. The shared candle service handles history and subscriptions. The Pine child process requests candle data through a bounded message interface. If an auxiliary series is corrected or disabled during a calculation, the runtime withholds the stale value even if the candle on the main timeframe stays unchanged.
 
 ## Existing file-based observation setup
 

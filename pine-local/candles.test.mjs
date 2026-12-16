@@ -71,6 +71,38 @@ function fixture(t, history = (start, end) => [start, start + step].filter(open 
   return { source, sockets, calls, setTime: value => { time = value; } };
 }
 
+test('warms deep screener series in bounded pages and retries only missing history', async t => {
+  for (const [interval, minutes, depth] of [['1m', 1, 1440], ['5m', 5, 1000]]) {
+    const duration = minutes * 60_000;
+    const end = depth * duration;
+    let now = end + 1_000;
+    const pages = [];
+    const source = createCandleSource({
+      origin: 'http://localhost:8080', now: () => now, makeWebSocket: url => new Socket(url),
+      fetch: async ({ searchParams: query }) => {
+        const until = Number(query.get('end') ?? query.get('before'));
+        const start = query.has('start') ? Number(query.get('start')) : until - Number(query.get('limit')) * duration;
+        const length = (until - start) / duration;
+        pages.push(length);
+        const candles = Array.from({ length }, (_, i) => bar(start + i * duration));
+        if (start === 0 && length > 1) candles.shift();
+        return Response.json({ timeframe: interval, start, end: until, candles: { [symbol]: candles } });
+      },
+    });
+    t.after(() => source.close());
+    const read = () => source.snapshot({ symbol, timeframe: interval });
+    assert.equal((await read()).historyComplete, false);
+    assert.deepEqual(pages, minutes === 1 ? [500, 500, 440] : [500, 500]);
+    now += 3_000;
+    const complete = await read();
+    assert.equal(pages.at(-1), 1);
+    assert.equal(complete.historyComplete, true);
+    assert.equal(complete.candles.length, depth);
+    assert.equal(complete.candles[0].openTime, 0);
+    assert.equal(complete.candles.at(-1).openTime, end - duration);
+  }
+});
+
 test('shares one public candle stream per timeframe and one warmup for identical requests, with forming bar parity', async t => {
   const { source, sockets, calls } = fixture(t);
   const one = source.snapshot({ symbol, timeframe });
