@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import { createCozySessionServer } from './cozy-mcp.mjs';
 import { createCozyProfileServer } from './profile-mcp.mjs';
 
 const origin = 'http://localhost:8080';
@@ -10,8 +11,11 @@ const agentId = 'c28af0d2-8cf4-4444-a6ed-3ce345016208';
 const agent = { id: agentId, tradeAllowed: false, draft: { revision: 1, config: { name: 'Test' } }, active: null,
   command: {enabled: false, version: 1}, runtime: {connected: false, lastHeartbeatAt: null}, watchlist: [] };
 
-async function connected(t, fetchImpl) {
-  const server = createCozyProfileServer({ origin, token, fetchImpl });
+function connected(t, fetchImpl, apiOrigin = origin) {
+  return connectServer(t, createCozyProfileServer({ origin: apiOrigin, token, fetchImpl }));
+}
+
+async function connectServer(t, server) {
   const client = new Client({ name: 'profile-test', version: '1' });
   const [left, right] = InMemoryTransport.createLinkedPair();
   await server.connect(right);
@@ -21,6 +25,116 @@ async function connected(t, fetchImpl) {
 }
 
 const value = result => JSON.parse(result.content[0].text);
+
+const historyRange = { symbol: 'BTCUSDT', intervalMs: 60_000, startTimeMs: 60_000, endTimeMs: 180_000 };
+const frequency = { ...historyRange, lookbackMs: 180_000 };
+const liquidations = { ...historyRange, rollingPeriodMs: 300_000 };
+const sample = { T: 120_000, n_peaks: 0, market_din: 0, time_delta_real: 784, n_buy: 4, n_sell: 0,
+  vol_buy: 8, vol_sell: 0, delta_mp: -1 };
+const frequencyResult = { ...frequency, expectedPoints: 3, missingPoints: 2, rows: [sample] };
+const liquidationResult = { ...liquidations, expectedPoints: 3, missingPoints: 2, coverageStartMs: 11_000,
+  rows: [{ T: 120_000, Q_buy: 14.2, Q_sell: 0 }] };
+
+test('profile-only history tools read fixed market routes and preserve zeroes, coverage and gaps', async (t) => {
+  const requests = [];
+  const client = await connected(t, async (...args) => {
+    requests.push(new Request(...args));
+    return Response.json(requests.length === 1 ? frequencyResult : liquidationResult);
+  });
+  const { tools } = await client.listTools();
+  const session = await connectServer(t, createCozySessionServer({ origin, token, agentId }));
+  const { tools: sessionTools } = await session.listTools();
+  for (const [name, path, args, expected] of [
+    ['cozy_frequency_history', 'frequency', frequency, frequencyResult],
+    ['cozy_liquidation_history', 'liquidations', liquidations, liquidationResult],
+  ]) {
+    const tool = tools.find(tool => tool.name === name);
+    assert.equal(tool?.annotations.readOnlyHint, true);
+    assert.equal(tool.annotations.destructiveHint, false);
+    assert.equal(tool.annotations.idempotentHint, true);
+    assert.equal(sessionTools.some(tool => tool.name === name), false);
+    const outcome = await client.callTool({ name, arguments: args });
+    assert.equal(outcome.isError, undefined);
+    assert.deepEqual(value(outcome), expected);
+    const request = requests.at(-1);
+    assert.equal(request.method, 'GET');
+    assert.equal(request.url, `${origin}/api/users/v1/agent-market/history/${path}?${new URLSearchParams(args)}`);
+    assert.equal(request.headers.get('authorization'), `Bearer ${token}`);
+    assert.equal(request.headers.has('cookie'), false);
+    assert.equal(request.redirect, 'error');
+    assert.equal(request.cache, 'no-store');
+    assert.equal(request.body, null);
+  }
+});
+
+test('history rejects ambiguous or oversized queries before I/O and accepts exactly 200 points', async (t) => {
+  const page = { ...frequency, startTimeMs: 0, endTimeMs: 199 * 60_000 };
+  let calls = 0;
+  const client = await connected(t, () => {
+    calls++;
+    return Response.json({ ...page, expectedPoints: 200, missingPoints: 200, rows: [] });
+  });
+  const name = 'cozy_frequency_history';
+  for (const invalid of [{ symbol: 'ethusdt' }, { symbol: 'USDT' }, { symbol: 'A'.repeat(33) + 'USDT' },
+    { symbol: 'BTCUSDT&x=1' }, { intervalMs: '60000' }, { intervalMs: 120_000 }, { lookbackMs: 9_000 },
+    { startTimeMs: -1 }, { startTimeMs: 1.5 }, { endTimeMs: Number.MAX_SAFE_INTEGER + 1 },
+    { endTimeMs: 1 }, { endTimeMs: 201 * 60_000 }, { rollingPeriodMs: 60_000 },
+    { path: '/agents' }, { origin: 'https://other.example' }]) {
+    assert.equal((await client.callTool({ name, arguments: { ...frequency, ...invalid } })).isError, true);
+  }
+  for (const invalid of [{ rollingPeriodMs: 10_000 }, { rollingPeriodMs: '60000' }, { lookbackMs: 60_000 }]) {
+    assert.equal((await client.callTool({ name: 'cozy_liquidation_history',
+      arguments: { ...liquidations, ...invalid } })).isError, true);
+  }
+  assert.equal(calls, 0);
+  const result = await client.callTool({ name, arguments: page });
+  assert.equal(result.isError, undefined);
+  assert.equal(value(result).expectedPoints, 200);
+  assert.equal(calls, 1);
+});
+
+test('history validates the requested series and point limit before returning upstream rows', async (t) => {
+  let body;
+  let calls = 0;
+  const client = await connected(t, () => { calls++; return Response.json(body); });
+  for (const invalid of [{ symbol: 'XRPUSDT' }, { lookbackMs: 30_000 }, { missingPoints: 0 },
+    { rows: [{ ...sample, T: 120_001 }] }, { rows: [sample, sample], missingPoints: 1 },
+    { rows: [{ ...sample, market_din: 1 }] }, { rows: [{ ...sample, T: 0 }] },
+    { rows: Array(201).fill(sample) }, { rows: [{ ...sample, n_peaks: -1 }] }]) {
+    body = { ...frequencyResult, ...invalid };
+    const before = calls;
+    const outcome = await client.callTool({ name: 'cozy_frequency_history', arguments: frequency });
+    assert.equal(calls, before + 1);
+    assert.equal(outcome.isError, true);
+    assert.doesNotMatch(outcome.content[0].text, /n_peaks|XRPUSDT/);
+  }
+});
+
+test('history counts only aligned timestamps and keeps absent liquidation coverage explicit', async (t) => {
+  const args = { ...liquidations, startTimeMs: 60_001, endTimeMs: 179_999, rollingPeriodMs: 7 * 86_400_000 };
+  const data = { ...args, coverageStartMs: null, expectedPoints: 1, missingPoints: 1, rows: [] };
+  const client = await connected(t, () => Response.json(data));
+  const outcome = await client.callTool({ name: 'cozy_liquidation_history', arguments: args });
+  assert.deepEqual(value(outcome), data);
+});
+
+test('history uses the configured HTTPS profile and reports quota backoff without leaking upstream text', async (t) => {
+  const profile = 'https://cozy.example';
+  const requests = [];
+  const fetchImpl = (...args) => {
+    requests.push(new Request(...args));
+    return Response.json({ error: { message: token } }, { status: 429, headers: { 'Retry-After': '9' } });
+  };
+  const client = await connected(t, fetchImpl, profile);
+  const outcome = await client.callTool({ name: 'cozy_liquidation_history', arguments: liquidations });
+  assert.equal(requests.length, 1);
+  assert.equal(new URL(requests[0].url).origin, profile);
+  assert.equal(outcome.isError, true);
+  assert.equal(value(outcome).scope, 'market');
+  assert.equal(value(outcome).code, 'rateLimited');
+  assert.ok(Date.parse(value(outcome).retryAt) > Date.now() + 7_000);
+  assert.equal(JSON.stringify(outcome).includes(token), false);
+});
 
 test('exposes typed quota errors without copying the upstream message or credential', async (t) => {
   const client = await connected(t, () => Response.json({
