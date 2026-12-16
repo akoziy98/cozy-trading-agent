@@ -778,7 +778,7 @@ export async function createBybitBroker({
     }
   }
 
-  async function place({ intent, config, decisionId, revision, authorize, report, onTiming, strategyCheck }) {
+  async function place({ intent, config, decisionId, revision, authorize, report, onTiming, strategyCheck, refreshEntry }) {
     if (typeof report !== 'function') throw new BybitBrokerError('Bybit order reporting callback is required');
     const rejectBeforeSend = (detail, error) => report({ status: 'rejected',
       explanation: ['Cozy не отправил заявку.', detail, safeRequestDiagnostic(error)].filter(Boolean).join(' ') });
@@ -945,6 +945,12 @@ export async function createBybitBroker({
     let acknowledgement, sendDiagnostic;
     let dispatchStep = 'Транспорт не подтвердил выполнение последней проверки перед отправкой.';
     try {
+      // Run the optional entry refresh after all network reads and staging. The
+      // synchronous transport guard below still checks quote age and authorization.
+      if (intent.action === 'open' && refreshEntry && await refreshEntry() !== true) {
+        dispatchStep = 'Не удалось повторно подтвердить сигнал входа перед отправкой.';
+        throw new BybitBrokerError('Entry signal changed during preflight');
+      }
       acknowledgement = await api.placeOrder(body, () => {
         const expired = closed ? 'Брокер остановился до отправки.' :
           accountAgeIssue(startedAt) ?? connectionAgeIssue() ?? quoteAgeIssue(ticker);

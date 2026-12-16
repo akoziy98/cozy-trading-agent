@@ -323,7 +323,10 @@ test('auxiliary history and freshness are rechecked with an unchanged primary ca
   };
   const service = createPineService({ config, ...primary, now: () => now });
   assert.equal(cell(await service.read(request())).value, 1);
+  const dispatch = await service.read(request(), { waitForCompletion: true, retainSnapshots: true });
+  assert.equal(service.areSnapshotsCurrent(dispatch), true);
   revision++;
+  assert.equal(service.areSnapshotsCurrent(dispatch), false);
   assert.equal(cell(await service.read(request())).value, 2);
   connected = false;
   assert.deepEqual(cell(await service.read(request())), { status: 'waiting-data' });

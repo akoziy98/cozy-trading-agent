@@ -44,7 +44,7 @@ export function createStrategyPineReader({ origin, token, agentId, fetchImpl = f
   }
 
   async function read({ agentId: requestedAgent, revision, references, screeners }, {
-    waitForCompletion = false, allowFormingUpdates = false, signal,
+    waitForCompletion = false, allowFormingUpdates = false, retainSnapshots = false, signal,
   } = {}) {
     if (closed || signal?.aborted || requestedAgent !== agentId || !Number.isSafeInteger(revision) ||
         revision < 1 || revision < latestRevision) return undefined;
@@ -65,9 +65,10 @@ export function createStrategyPineReader({ origin, token, agentId, fetchImpl = f
       if (signal?.aborted || current !== selected) return undefined;
       const definitions = current.references.map((reference) => current.catalog.get(reference));
       const observationOnly = waitForCompletion && allowFormingUpdates === true;
-      const result = await current.service.read({ agentId, screeners }, { waitForCompletion, allowFormingUpdates: observationOnly, signal });
+      const result = await current.service.read({ agentId, screeners },
+        { waitForCompletion, allowFormingUpdates: observationOnly, retainSnapshots, signal });
       if (signal?.aborted || current !== selected) return undefined;
-      evidence.set(result, { current, definitions, observationOnly });
+      evidence.set(result, { current, definitions, observationOnly, retainSnapshots });
       return result;
     } catch { return undefined; }
   }
@@ -83,6 +84,7 @@ export function createStrategyPineReader({ origin, token, agentId, fetchImpl = f
   read.isCurrent = (result) => {
     const snapshot = evidence.get(result);
     return Boolean(snapshot && !snapshot.observationOnly && selected === snapshot.current &&
+      (!snapshot.retainSnapshots || selected.service.areSnapshotsCurrent(result)) &&
       selected.references.every((reference, index) => snapshot.definitions[index] &&
         selected.catalog.get(reference) === snapshot.definitions[index]));
   };
