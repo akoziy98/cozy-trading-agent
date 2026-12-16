@@ -83,7 +83,9 @@ For a strategy that exits based on the entry deviation, add `countertrendExit` t
 }
 ```
 
-The runtime reads every page of each saved screener and checks the filters and fresh price deviation before limiting the model input. Both `F7` plots must read `+1` for a long at or below the negative threshold, or `-1` for a short at or above the positive threshold. The threshold comes from `countertrendExit.minEntryParameter`. Account exits take priority. Owned rows come first in the 12-row input, followed by eligible unoccupied symbols ranked by absolute deviation, then ticker. A failed page or interrupted scan defers entries. Missing or stale Pine values exclude that candidate. The runtime reads the selected signals again in strict mode and verifies their freshness before submission.
+The runtime reads every page of each saved screener and checks the filters and fresh price deviation before limiting the model input. Both `F7` plots must read `+1` for a long at or below the negative threshold, or `-1` for a short at or above the positive threshold. The threshold comes from `countertrendExit.minEntryParameter`. Account exits take priority. Owned rows come first in the 12-row input, followed by eligible unoccupied symbols ranked by absolute deviation, then ticker. A failed page or interrupted scan defers entries. Missing or stale Pine values exclude that candidate. The runtime checks both signals in strict mode before asking the model.
+
+If the model proposes an entry, the broker first checks the account, open orders and order book. Then the runtime reads both F7 signals again for the selected symbol and screener. At submission it checks the age of the original price and screener metrics, the indicator settings and the candle versions used by the final read. A new tick on either timeframe or a dependent series after that read blocks the order, even within the same bar. The next cycle can reconsider the symbol. Account exits do not require this check.
 
 For a live launch, pass the required absolute path to the prepared plan. This command can send real orders.
 

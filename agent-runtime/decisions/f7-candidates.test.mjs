@@ -46,7 +46,7 @@ function fixture(t, { rows = [marketRow(open.symbol)], answer = open, amend, acc
         return [id, { status: 'ready', value: 1, asOfMs: nowMs, candleOpenTimeMs: nowMs - nowMs % duration }];
       })) }));
       const scope = { name, selectionComplete: true, columns, rows, complete: true, configured: true };
-      amend?.(scope, scan);
+      amend?.(scope, scan, options);
       return scope;
     }) };
     if (!scan) receipts.add(output);
@@ -185,4 +185,45 @@ test('refuses the opposite direction and a stale entry receipt even after the mo
   const decision = await stale.decide();
   stale.advance(90_001);
   assert.equal(stale.adapter.revalidateDecision(decision), false);
+});
+
+test('dispatch needs a second strict read of only the selected F7 pair after the model', async (t) => {
+  let finalReads = 0;
+  const f = fixture(t, { rows: [marketRow(open.symbol), marketRow('OTHERUSDT')], amend(scope, scan, options) {
+    if (!options.retainSnapshots) return;
+    finalReads++;
+    assert.equal(scan, false);
+    assert.equal(options.waitForCompletion, true);
+    assert.equal(scope.name, open.screener);
+    assert.deepEqual(scope.rows.map(row => row.symbol), [open.symbol]);
+  } });
+  const proposal = await f.decide();
+  assert.equal(proposal.action, 'open');
+  assert.equal(f.adapter.revalidateDecision(proposal, { atDispatch: true }), false);
+  assert.equal(await f.adapter.refreshF7Entry(proposal), true);
+  assert.equal(finalReads, 1);
+  assert.equal(f.adapter.revalidateDecision(proposal, { atDispatch: true }), true);
+  f.invalidate();
+  assert.equal(f.adapter.revalidateDecision(proposal, { atDispatch: true }), false);
+});
+
+test('an intrabar F7 change, missing final read or expired market evidence blocks dispatch', async (t) => {
+  for (const change of [
+    scope => { scope.rows[0].indicators.fast.value = -1; },
+    scope => { scope.rows[0].indicators.slow.status = 'waiting-data'; },
+    () => { throw new Error('test final read failed'); },
+  ]) {
+    const f = fixture(t, { amend(scope, scan, options) { if (options.retainSnapshots) change(scope); } });
+    const proposal = await f.decide();
+    assert.equal(proposal.action, 'open');
+    assert.equal(await f.adapter.refreshF7Entry(proposal), false);
+    assert.equal(f.adapter.revalidateDecision(proposal, { atDispatch: true }), false);
+  }
+  const row = marketRow(open.symbol);
+  row.sources.price_window = { ...source, asOfMs: nowMs - 29_000, ageMs: 29_000 };
+  const f = fixture(t, { rows: [row] });
+  const proposal = await f.decide();
+  assert.equal(await f.adapter.refreshF7Entry(proposal), true);
+  f.advance(1_001);
+  assert.equal(f.adapter.revalidateDecision(proposal, { atDispatch: true }), false);
 });

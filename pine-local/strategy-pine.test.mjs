@@ -121,7 +121,12 @@ test('selected Pine awaits every row in an explicit batch larger than the former
   assert.equal(result.screeners[0].complete, true);
   assert.deepEqual(result.screeners[0].rows.map(({ symbol }) => symbol), symbols);
 
+  const single = { ...query, screeners: [{ name: 'Signals', symbols: ['TEST0USDT'] }] };
+  const dispatch = await read(single, { waitForCompletion: true, retainSnapshots: true });
+  assert.equal(read.isCurrent(dispatch), true);
   unchangedTick = false;
+  assert.equal(read.isCurrent(dispatch), false, 'a newer tick invalidates the dispatch proof in the same bar');
+  assert.equal(read.isCurrent(result), true, 'ordinary receipts still check configuration only');
   const observation = await read(query, { waitForCompletion: true, allowFormingUpdates: true });
   const [column] = observation.screeners[0].columns;
   assert.equal(observation.screeners[0].rows[40].indicators[column.id].status, 'ready');

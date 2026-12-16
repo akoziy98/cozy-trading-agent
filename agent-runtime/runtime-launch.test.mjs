@@ -570,11 +570,22 @@ test('legacy scoped runtime token remains available without any profile API requ
   assert.deepEqual(f.calls, []);
 });
 
+test('an F7 plan without final confirmation support fails before claiming the executor', async () => {
+  const broker = { environment: 'mainnet', snapshot() {}, submit() {}, resolveScope() {} };
+  const f = fixture({ mode: 'trade', defaults: true, broker });
+  Object.assign(f.adapter, { liveDecisions: true, accountRuleExits: true, revalidateAccountExit() {}, revalidateDecision() {} });
+  f.strategyPreparation.countertrendEntry = { kind: 'f7', fastIndicatorId: 'fast', slowIndicatorId: 'slow' };
+  await assert.rejects(prepareRuntimeLaunch(f.env, f.inputs), /F7/);
+  assert.deepEqual(f.calls.map(({ method }) => method), ['GET']);
+});
+
 test('only an opted-in F7 plan requests complete named screeners and forwards column freshness checks', async () => {
   for (const enabled of [false, true]) {
-    const broker = { environment: 'mainnet', snapshot() {}, submit() {} };
+    const broker = { environment: 'mainnet', snapshot() {}, submit() {}, resolveScope() {} };
     const f = fixture({ mode: 'trade', broker, defaults: true });
     if (enabled) f.strategyPreparation.countertrendEntry = { kind: 'f7', fastIndicatorId: 'fast', slowIndicatorId: 'slow' };
+    Object.assign(f.adapter, { liveDecisions: true, accountRuleExits: true, refreshF7Entry: () => true,
+      revalidateAccountExit() {}, revalidateDecision() {} });
     const original = f.inputs.loadAdapter;
     let readPine;
     f.inputs.loadAdapter = (file, config, options) => {
@@ -587,6 +598,7 @@ test('only an opted-in F7 plan requests complete named screeners and forwards co
     const launched = await prepareRuntimeLaunch(f.env, f.inputs);
     assert.equal(launched.adapter.fullScreener === true, enabled);
     assert.equal(launched.adapter.strategyScreeners === true, enabled);
+    assert.equal(typeof launched.adapter.refreshF7Entry === 'function', enabled);
     assert.equal(readPine.isColumnCurrent({ column: 'a' }, 'a'), true);
     assert.equal(readPine.isColumnCurrent({ column: 'a' }, 'b'), false);
   }

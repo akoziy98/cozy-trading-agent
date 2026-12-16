@@ -1331,6 +1331,36 @@ test('live freshness checks original decision evidence once, regardless of broke
   assert.equal(wire.events.at(-1).explanation, 'Cozy не отправил заявку. Не прошла проверка размера.');
 });
 
+test('F7 refreshes the exact decision inside broker preflight and checks its receipt at dispatch', async (t) => {
+  const { start } = await fixture(t);
+  const { broker, calls } = brokerFixture();
+  const proposal = { action: 'open', symbol: 'BTCUSDT', screener: 'Скринер', direction: 'long', requiredMetrics: ['delta_mp'] };
+  const checks = [];
+  broker.resolveScope = async () => ({ symbol: 'BTCUSDT', positionIdx: 1 });
+  broker.submit = async ({ intent, authorize, refreshEntry }) => {
+    checks.push('preflight');
+    assert.equal(await refreshEntry(), true);
+    authorize();
+    calls.push(intent);
+  };
+  const { runtime, wire } = await start(agentId, { enforceRisk: true, liveDecisions: true, broker,
+    decide: async () => proposal,
+    async refreshF7Entry(candidate) { assert.equal(candidate, proposal); checks.push('refresh'); return true; },
+    revalidateDecision(candidate, { atDispatch }) {
+      assert.equal(candidate, proposal);
+      if (atDispatch) checks.push('dispatch');
+      return true;
+    },
+  });
+  enableRisk(wire);
+  wire.context.config.customIndicators = [{ workspaceId: otherAgentId, indicatorId: 'my-pine' }];
+  await sync(runtime);
+  await runtime.superviseRisk();
+  await runtime.cycle();
+  assert.deepEqual(checks, ['preflight', 'refresh', 'dispatch']);
+  assert.equal(calls.length, 1);
+});
+
 test('a live Pine entry verifies its original indicator data again before sending an order', async (t) => {
   const { start } = await fixture(t);
   const { broker, calls } = brokerFixture();

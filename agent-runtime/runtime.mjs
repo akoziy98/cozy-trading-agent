@@ -986,9 +986,12 @@ export class AgentRuntime {
           (!Number.isFinite(entryPriceDeltaPct) || entryPriceDeltaPct === 0 || Math.abs(entryPriceDeltaPct) > 1e6)) {
         throw new TradeBlocked('dataStale', 'Не подтверждена исходная амплитуда изменения цены для входа.');
       }
-      const verifyDecision = () => {
+      const refreshEntry = action === 'open' && this.#adapter.refreshF7Entry ?
+        () => this.#adapter.refreshF7Entry(proposal) : undefined;
+      const verifyDecision = (atDispatch = false) => {
         let rejection;
-        if (this.#adapter.revalidateDecision?.(proposal, { onRejection: (detail) => { rejection ??= detail; } }) !== true)
+        if (this.#adapter.revalidateDecision?.(proposal, { ...(atDispatch && { atDispatch }),
+          onRejection: (detail) => { rejection ??= detail; } }) !== true)
           throw new TradeBlocked('dataStale', rejection ?? 'Cozy не подтвердил данные, на которых основано решение.');
       };
       if (accountExit) {
@@ -1024,13 +1027,12 @@ export class AgentRuntime {
       const preparedAtMs = this.#wallNow();
       const prepared = await this.#snapshot(revision, config, { symbol, positionIdx: scope.positionIdx });
       let submissionAtMs;
-      // The adapter anchors ordinary market freshness to the model's decision time.
-      // An entry with Pine also requires the retained indicator configuration and candle to be current at submission.
+      // F7 entries additionally require a strict receipt from the broker's final preflight.
       const checkAuthorization = (current, planned, preparing) => {
         if (signal.aborted || !this.#entryWindowOpen())
           throw new TradeBlocked('tradeNotAuthorized', 'Решение отменено или истекло торговое окно.');
         this.#assertLiveWrite(revision, intent);
-        if (verifyPineBeforeSending) verifyDecision();
+        if (verifyPineBeforeSending || refreshEntry) verifyDecision(Boolean(refreshEntry && !preparing));
         authorizeAccount(current, config, intent, this.#agentId, planned, preparing);
         if (action === 'open' && (!this.#assess(config, current).canOpen || this.#currentRisk(revision)?.exits.length))
           throw new TradeBlocked('riskDataUnavailable', 'Риск-контроль не разрешил новый вход при текущем состоянии счёта.');
@@ -1049,7 +1051,7 @@ export class AgentRuntime {
       checkAuthorization(prepared, undefined, true);
       const authorize = (current = prepared, planned) => checkAuthorization(current, planned);
       submissionAtMs = this.#wallNow();
-      await broker.submit({ intent, config, revision, decisionId: id, authorize, ...(onTiming && { onTiming }),
+      await broker.submit({ intent, config, revision, decisionId: id, authorize, ...(refreshEntry && { refreshEntry }), ...(onTiming && { onTiming }),
         report: (result) => this.#reportImmediateTrade(revision, id, symbol, result) });
     } catch (error) { await this.#recordTradeFailure(revision, id, symbol, error); }
   }

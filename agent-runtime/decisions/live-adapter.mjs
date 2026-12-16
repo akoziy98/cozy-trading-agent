@@ -211,6 +211,26 @@ export function createAdapter({ agentId } = {}, {
     return original;
   }
 
+  async function refreshF7Entry(decision) {
+    const original = verifyProposal(decision);
+    if (!original?.f7 || decision.action !== 'open') return false;
+    const { f7, signal } = original;
+    f7.receipt = undefined;
+    const { screener: name, symbol, direction } = decision;
+    const input = { screeners: [{ name, rows: [{ symbol }] }], watchlist: [] };
+    const collected = await collectLocalPine(input, { agentId, signal,
+      readPine: (request, options) => f7.readPine(request, { ...options, waitForCompletion: true, retainSnapshots: true }),
+    });
+    const nowMs = now();
+    if (!collected.response || verifyProposal(decision) !== original || !pineStillCurrent(original.pine, nowMs) ||
+        readStrategyPine.isCurrent(collected.response) !== true) return false;
+    const signals = readF7Signals(collected, { pair: f7.pair, nowMs, maxAgeMs: maxPineValueAgeMs,
+      isColumnCurrent: f7.isColumnCurrent });
+    if (signals.get(decisionScope(name, symbol)) !== (direction === 'long' ? 1 : -1)) return false;
+    f7.receipt = collected.response;
+    return true;
+  }
+
   function planAccountExit({ context, account, accountAsOfMs, manualScopes, policy, signal, at }) {
     if (!Array.isArray(manualScopes) || !readyExitAccount(account, context.config.environment, accountAsOfMs, at)) return;
     const candidates = [];
@@ -240,6 +260,7 @@ export function createAdapter({ agentId } = {}, {
   return {
     liveDecisions: true,
     ...(strategyPreparation?.countertrendExit && { accountRuleExits: true }),
+    ...(strategyPreparation?.countertrendEntry && { refreshF7Entry }),
     sample({ context, account, nowMs = now() } = {}) { return Boolean(build({ context, account, nowMs })?.input); },
     async decide({ purpose = 'live', context, account, accountAsOfMs, manualScopes = [], entriesAllowed, signal, onModelStart, onModelUsage } = {}) {
       if (shutdown.signal.aborted || signal?.aborted || purpose !== 'live') return skipped;
@@ -410,16 +431,22 @@ export function createAdapter({ agentId } = {}, {
       const result = freeze(checked);
       if (['open', 'reduce', 'close'].includes(result.action)) prepared.set(result, {
         revision, evidence, signal: turnSignal, decisionAtMs: outcome.decisionAtMs, pine,
+        ...(pair && result.action === 'open' && { f7: { pair, readPine, isColumnCurrent } }),
       });
       return result;
     },
-    revalidateDecision(decision, { onRejection } = {}) {
+    revalidateDecision(decision, { onRejection, atDispatch = false } = {}) {
       const original = verifyProposal(decision, onRejection);
       if (!original || original.exit) return false;
+      const checkAtMs = original.f7 ? now() : original.decisionAtMs;
+      if (checkAtMs < original.decisionAtMs) return rejectEntryRecheck(onRejection, 'invalidTime');
       const { entryPriceDeltaPct: _entryPriceDeltaPct, ...validatedDecision } = decision;
       if (!recheckDecisionFreshness(validatedDecision, {
-        initialEvidence: original.evidence, decisionAtMs: original.decisionAtMs, onRejection,
+        initialEvidence: original.evidence, decisionAtMs: checkAtMs, onRejection,
       })) return false;
+      if (atDispatch && original.f7 && (!original.f7.receipt || readStrategyPine.isCurrent(original.f7.receipt) !== true)) {
+        return rejectEntryRecheck(onRejection, 'unverified', pineUnavailable.reason);
+      }
       return !original.pine || pineStillCurrent(original.pine, now()) || rejectEntryRecheck(onRejection, 'unverified', pineUnavailable.reason);
     },
     revalidateAccountExit(decision, { account, accountAsOfMs, nowMs = now(), manualScopes = [], onRejection } = {}) {

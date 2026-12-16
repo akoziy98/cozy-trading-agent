@@ -94,6 +94,24 @@ async function seedResting(h, { reduceOnly = false, acknowledged = true, timeInF
   return body;
 }
 
+test('the last asynchronous entry check runs after the quote and before synchronous dispatch', async (t) => {
+  for (const confirmed of [false, true]) {
+    const h = await setup(t);
+    const quote = h.client.getBestQuote;
+    h.client.getBestQuote = async () => { h.events.push('quote'); return quote(); };
+    const broker = await h.make();
+    await h.write(broker, { refreshEntry: async () => {
+      await Promise.resolve();
+      h.events.push('confirm');
+      return confirmed;
+    } });
+    assert.deepEqual(h.events.filter(item => typeof item === 'string'),
+      confirmed ? ['quote', 'confirm', 'prepared', 'authorize'] : ['quote', 'confirm']);
+    assert.equal(h.events.some(event => event[0] === 'write'), confirmed);
+    if (!confirmed) assert.equal((await broker.snapshot({ config })).ready, true);
+  }
+});
+
 test('strategy recovery reports external amendments without treating them as authenticated original terms', async (t) => {
   const h = await setup(t, { getExecutions: async () => [] });
   const original = await seedResting(h);

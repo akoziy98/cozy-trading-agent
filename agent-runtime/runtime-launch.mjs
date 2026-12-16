@@ -291,6 +291,12 @@ export async function prepareRuntimeLaunch(env = process.env, {
       await loadAdapter(adapterPath ? resolve(adapterPath) : defaultPath, localConfig,
         builtinTrading ? { ...decisionOptions, readStrategyPine, strategyPreparation, apiOrigin, marketFetch: fetchImpl } : undefined);
     if (typeof adapter?.decide !== 'function') throw new RuntimeLaunchError('The runtime adapter must provide a decide function.');
+    const f7 = builtinTrading && strategyPreparation?.countertrendEntry?.kind === 'f7';
+    if (f7 && (adapter.liveDecisions !== true || adapter.accountRuleExits !== true ||
+        typeof adapter.refreshF7Entry !== 'function' || typeof adapter.revalidateDecision !== 'function' ||
+        typeof adapter.revalidateAccountExit !== 'function')) {
+      throw new RuntimeLaunchError('F7 requires final entry confirmation and account exit checks.');
+    }
     let token = legacyToken;
     if (target) {
       if (target.mode === 'trade' && adapter.observationOnly === true) {
@@ -423,7 +429,8 @@ export async function prepareRuntimeLaunch(env = process.env, {
             ...(recovery && { recovery }),
             ...(builtinTrading && { strategyPine: true }),
             ...(dynamicsRules && { fullScreener: true }),
-            ...(builtinTrading && strategyPreparation?.countertrendEntry && { fullScreener: true, strategyScreeners: true }),
+            ...(f7 && { fullScreener: true, strategyScreeners: true,
+              refreshF7Entry: decisionAdapter.refreshF7Entry.bind(decisionAdapter) }),
             ...(accountRuleExits && { accountRuleExits: true,
               revalidateAccountExit: decisionAdapter.revalidateAccountExit.bind(decisionAdapter) }),
             ...(decisionAdapter.liveDecisions === true && { liveDecisions: true,

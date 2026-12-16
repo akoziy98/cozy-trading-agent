@@ -262,7 +262,17 @@ export function createPineService({ config, candleSource, engine, workspaceCatal
     }) };
   }
 
-  async function read(input, { waitForCompletion = false, allowFormingUpdates = false, signal } = {}) {
+  // A single-symbol dispatch receipt must remain verifiable without another async read.
+  // Never retain full candle histories for broad scans or expose them in the response.
+  const receipts = new WeakMap();
+  function areSnapshotsCurrent(result) {
+    const snapshots = receipts.get(result);
+    const clock = now();
+    return Boolean(snapshots?.length && typeof candleSource.isSnapshotCurrent === 'function' &&
+      snapshots.every(snapshot => snapshotCurrent(snapshot, clock, false)));
+  }
+
+  async function read(input, { waitForCompletion = false, allowFormingUpdates = false, retainSnapshots = false, signal } = {}) {
     const requestSignal = lifetimeSignal && signal ? AbortSignal.any([lifetimeSignal, signal]) : lifetimeSignal ?? signal;
     requestSignal?.throwIfAborted();
     const newPlan = plan(input, waitForCompletion && allowFormingUpdates === true);
@@ -299,7 +309,13 @@ export function createPineService({ config, candleSource, engine, workspaceCatal
       finally { clearTimeout(timer); }
     }
     requestSignal?.throwIfAborted();
-    return response(active.plan);
+    const result = response(active.plan);
+    if (retainSnapshots && waitForCompletion && !active.plan.allowFormingUpdates && active.plan.jobs.length === 1) {
+      const [{ row }] = active.plan.jobs;
+      if (row.done) receipts.set(result, [...row.indicators.values()].flatMap(({ snapshot, value }) =>
+        [snapshot, ...(value.dependencies ?? [])]));
+    }
+    return result;
   }
-  return { read };
+  return { read, areSnapshotsCurrent };
 }
