@@ -131,6 +131,8 @@ async function fixture(t, { terminal = true, dispatchChange, duration = 15_000, 
   riskExit = live, limits, executionSettings, lotSizeFilter, initialPositions = [], existingManagedPosition,
   screenerOfflineAfterDecision = false, modelDelayMs = 0, profitCloseBid, countertrend = false, restingLimit = false } = {}) {
   const profitClose = profitCloseBid !== undefined;
+  const scaleIn = limits?.scaleIn;
+  const executions = [];
   const temp = await mkdtemp(join(tmpdir(), 'cozy-bybit-stack-'));
   let store, broker, runtime;
   const originalFetch = globalThis.fetch;
@@ -154,6 +156,7 @@ async function fixture(t, { terminal = true, dispatchChange, duration = 15_000, 
   let position = existingManagedPosition && structuredClone(existingManagedPosition);
   const active = structuredClone(context);
   Object.assign(active.config.limits, { maxLossUsdt: 2, maxHoldSeconds: 30 }, limits);
+  if (scaleIn) active.config.checkIntervalSeconds = 1;
   if (restingLimit) active.config.customParameters = [{ name: 'AllowRestingLimits', value: 1 }];
   let strategyPreparation;
   if (countertrend) {
@@ -270,18 +273,23 @@ async function fixture(t, { terminal = true, dispatchChange, duration = 15_000, 
         return bybit({ orderId, orderLinkId: pendingOrder.orderLinkId });
       }
       assert.equal(url.pathname, '/v5/order/create');
-      assert(writes.length <= (live ? 2 : 1));
-      pendingOrder = writes.at(-1).body;
+      assert(writes.length <= (scaleIn ? 3 : live ? 2 : 1));
       orderNumber++;
-      const exchangeId = orderNumber === 1 ? orderId : 'mock-risk-close';
+      const exchangeId = orderNumber === 1 ? orderId : scaleIn && orderNumber === 2 ? 'mock-increase' : 'mock-risk-close';
+      pendingOrder = { ...writes.at(-1).body, orderId: exchangeId };
       if (restingLimit) {
         assert.equal(restingStatus, undefined);
         restingStatus = 'New';
       } else if (live) {
         const seq = 500 + orderNumber;
-        assert.equal(pendingOrder.reduceOnly, !!existingManagedPosition || orderNumber > 1);
-        position = pendingOrder.reduceOnly ? undefined : { symbol, positionIdx: 1, side: 'Buy', size: pendingOrder.qty, markPrice: '10',
-        avgPrice: '10', leverage: '1', unrealisedPnl: '0', positionStatus: 'Normal', openTime: epoch + elapsed, seq };
+        assert.equal(pendingOrder.reduceOnly, !!existingManagedPosition || orderNumber > (scaleIn ? 2 : 1));
+        if (scaleIn) executions.push({ symbol, orderId: exchangeId, orderLinkId: pendingOrder.orderLinkId,
+          side: pendingOrder.side, execType: 'Trade', execId: 'fill-' + orderNumber,
+          execQty: pendingOrder.qty, execPrice: '10', execTime: String(epoch + elapsed) });
+        if (pendingOrder.reduceOnly) position = undefined;
+        else if (position) position = { ...position, seq, size: String(Number(position.size) + Number(pendingOrder.qty)) };
+        else position = { symbol, positionIdx: 1, side: 'Buy', size: pendingOrder.qty, markPrice: '10',
+          avgPrice: '10', leverage: '1', unrealisedPnl: '0', positionStatus: 'Normal', openTime: epoch + elapsed, seq };
       }
       events.push('bybit:POST');
       return bybit({ orderId: exchangeId, orderLinkId: pendingOrder.orderLinkId });
@@ -310,7 +318,12 @@ async function fixture(t, { terminal = true, dispatchChange, duration = 15_000, 
         return linear(position ? [...initialPositions, position] : initialPositions);
       }
       case '/v5/execution/list':
-        assert.fail('Position management must not query execution history');
+        assert(scaleIn, 'Position management without scale-in must not query execution history');
+        assert.equal(query.get('category'), 'linear');
+        assert.equal(query.get('symbol'), symbol);
+        if (query.has('orderId')) return linear(executions.filter((row) => row.orderId === query.get('orderId')));
+        return linear(executions.filter(({ execTime }) => Number(execTime) >= Number(query.get('startTime')) &&
+          Number(execTime) <= Number(query.get('endTime'))));
       case '/v5/order/realtime':
       case '/v5/order/history':
         assert.equal(query.get('category'), 'linear');
@@ -324,7 +337,7 @@ async function fixture(t, { terminal = true, dispatchChange, duration = 15_000, 
         assert.equal(query.get('orderLinkId'), pendingOrder.orderLinkId);
         events.push('bybit:lookup:' + url.pathname);
         if (restingLimit) return linear([restingRow()]);
-        return linear(terminal ? [{ ...pendingOrder, orderId: orderNumber === 1 ? orderId : 'mock-risk-close', orderStatus: 'Filled',
+        return linear(terminal ? [{ ...pendingOrder, orderStatus: 'Filled', ...(scaleIn && { avgPrice: '10' }),
           cumExecQty: pendingOrder.qty, leavesQty: '0', leavesValue: '0', updatedTime: String(epoch + elapsed) }] : []);
       case '/v5/market/instruments-info':
         assert.equal(query.get('symbol'), symbol);
@@ -382,6 +395,12 @@ async function fixture(t, { terminal = true, dispatchChange, duration = 15_000, 
       }
       assert.equal(input.entriesAllowed, true);
       assert(!JSON.stringify(input).includes(apiSecret));
+      if (scaleIn && input.positions.length) {
+        assert.equal(input.openingsAllowed, false);
+        assert.equal(input.positions[0].scaleIn.adds, 0);
+        return { action: 'increase', symbol, screener: 'Скринер', direction: 'long', setup: null,
+          requiredMetrics: ['current_price', 'delta_mp'], reason: 'Fixture increase.' };
+      }
       if (modelDelayMs) {
         elapsed += modelDelayMs;
         await runtime.heartbeat();
@@ -418,9 +437,18 @@ async function fixture(t, { terminal = true, dispatchChange, duration = 15_000, 
   }
   if (riskExit && !existingManagedPosition) {
     assert.equal(writes.length, 1);
+    if (scaleIn) {
+      elapsed += 1_000;
+      await runtime.heartbeat();
+      await runtime.poll();
+      await runtime.superviseRisk();
+      await runtime.cycle();
+      assert.equal(writes.length, 2, JSON.stringify({ journal, logs, errors }));
+    }
     const [opened] = (await broker.snapshot({ config: active.config })).positions;
     assert.equal(opened.openedAtMs, epoch);
     assert.equal(opened.entrySetup, 'continuation');
+    if (scaleIn) assert.equal(opened.scaleIn.adds, 1);
     elapsed += 2_500;
     position.seq += 17; // An exchange bookkeeping update cannot remove this account position from supervision.
     position.unrealisedPnl = '-2';
@@ -466,6 +494,25 @@ test('bundled model opens one signed hedge order and the independent risk loop s
   assert.equal(writes.some(({ body }) => Object.hasOwn(body, 'entrySetup')), false);
   assert.deepEqual(journal.filter(({ kind }) => kind === 'decision').map(({ status, reason }) => [status, reason]),
     [['open', 'strategy'], ['close', 'riskLossLimit']]);
+});
+
+test('bundled model increases at full capacity within 6 USDT and risk closes the entire enlarged position', async (t) => {
+  const { writes, journal } = await fixture(t, { live: true,
+    limits: { maxPositions: 1, scaleIn: { maxAdds: 1, notionalUsdt: 6, cooldownSeconds: 1 } } });
+  assert.deepEqual(writes.map(({ body }) => [body.symbol, body.positionIdx, body.side, body.qty, body.reduceOnly]), [
+    [symbol, 1, 'Buy', '3.9', false], [symbol, 1, 'Buy', '0.5', false], [symbol, 1, 'Sell', '4.4', true],
+  ]);
+  const increase = writes[1].body;
+  assert.equal(increase.price, '10.02');
+  assert(Number(increase.qty) * Number(increase.price) <= 6);
+  const decisions = journal.filter(({ kind }) => kind === 'decision');
+  assert.deepEqual(decisions.map(({ status, reason }) => [status, reason]),
+    [['open', 'strategy'], ['increase', 'strategy'], ['close', 'riskLossLimit']]);
+  for (const [index, decision] of decisions.entries()) {
+    const trades = journal.filter(({ kind, decisionId }) => kind === 'trade' && decisionId === decision.id);
+    assert.deepEqual(trades.map(({ status }) => status), ['accepted', 'filled']);
+    assert(trades.every(({ orderLinkId }) => orderLinkId === writes[index].body.orderLinkId));
+  }
 });
 
 test('a confirmed countertrend entry retains its deviation and the strategy stop signs a close after one hour', async (t) => {

@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 import { z } from 'zod';
 import { marketScopes, readContextBody, screenerKey, screenerName } from './agent-market-context.mjs';
+import { canIncrease, readScaleIn } from './scale-in.mjs';
 import { uuid } from './state.mjs';
 import { collectDynamicsMarket, collectStrategyMarkets } from './decisions/dynamics-market.mjs';
 import { assessPositionRisk, readPositionRiskLimits } from './decisions/position-risk.mjs';
@@ -20,7 +21,8 @@ const RISK_AGE_MS = 5_000;
 const LIVE_MODEL_MS = 30_000;
 const SYMBOL = /^[A-Z0-9]{1,32}USDT$/;
 const ORDER_ID = /^[A-Za-z0-9_-]+$/;
-const SUBMIT_ACTIONS = ['open', 'reduce', 'close'];
+const isEntry = (action) => action === 'open' || action === 'increase';
+const SUBMIT_ACTIONS = ['open', 'increase', 'reduce', 'close'];
 const ACTIONS = ['wait', 'hold', ...SUBMIT_ACTIONS, 'cancel'];
 const OPERATIONS = ['preview', 'cancelEntries', 'stop', 'takeover', 'handback', 'resolveRecovery'];
 const TRADE_STATUSES = ['accepted', 'partial', 'filled', 'uncertain', 'rejected', 'cancelled'];
@@ -104,7 +106,7 @@ function readDecision(value) {
   if ((SUBMIT_ACTIONS.includes(value.action) || value.action === 'cancel') && !hasScope(value))
     throw new Error('Invalid strategy position scope');
   if (value.action === 'cancel' && !validId(value.orderId, 64)) throw new Error('Invalid strategy order ID');
-  if (value.action === 'open' && (!['Buy', 'Sell'].includes(value.side) ||
+  if (isEntry(value.action) && (!['Buy', 'Sell'].includes(value.side) ||
       (value.positionIdx === 1 && value.side !== 'Buy') || (value.positionIdx === 2 && value.side !== 'Sell')))
     throw new Error('Invalid strategy entry side');
   if (value.limitOrder === undefined) return value;
@@ -193,6 +195,33 @@ function openingExposure(account, agentId) {
   ];
 }
 
+function accountExposure(account, config, agentId) {
+  const limit = riskNotional(config.limits.maxTotalNotionalUsdt, false);
+  if (!limit || !account?.ready || !hasAccountRows(account)) return;
+  let reserved = 0n, used = 0n;
+  for (const row of openingExposure(account, agentId)) {
+    if (row.amount === undefined) return;
+    if (row.open === true) reserved += row.amount;
+    used += row.amount;
+  }
+  const decimal = (n) => formatRiskNotional(n).replace(',', '.');
+  return { reservedNotionalUsdt: decimal(reserved), remainingNotionalUsdt: decimal(used < limit ? limit - used : 0n) };
+}
+
+function checkIncrease(original, current, intent, config, revision, nowMs) {
+  const matches = current.positions.filter((row) => sameScope(row, intent));
+  const [next] = matches;
+  if (intent.limitOrder?.quantity !== undefined || matches.length !== 1 ||
+      !samePosition(original, next) || next.side !== intent.side ||
+      !canIncrease(original, config, revision, nowMs) || !canIncrease(next, config, revision, nowMs) ||
+      original.size !== next.size || original.entryPrice !== next.entryPrice ||
+      original.scaleIn.tradeId !== next.scaleIn.tradeId || original.scaleIn.adds !== next.scaleIn.adds ||
+      original.scaleIn.lastFillAtMs !== next.scaleIn.lastFillAtMs ||
+      current.orders.some((row) => row.open !== false && sameScope(row, intent))) {
+    throw new TradeBlocked('accountUncertain', 'Не подтверждены исходная сделка, лимит доборов, пауза или отсутствие заявок в слоте.');
+  }
+}
+
 function entrySlotReason(account, config, agentId) {
   const limit = config.limits?.maxPositions;
   if (!Number.isSafeInteger(limit) || limit <= 0 || !hasAccountRows(account)) return;
@@ -220,15 +249,16 @@ function authorizeAccount(account, config, intent, agentId, planned, preparing =
     throw new TradeBlocked('accountUncertain', occupied ? unmanagedOverlap : 'Брокер не подтвердил, что агенту доступна эта сторона позиции.');
   }
   const positions = account.positions.filter(isOpenPosition);
-  if (intent.action !== 'open') {
+  if (!isEntry(intent.action)) {
     if (!positions.some((position) => owned(position) && sameScope(position, intent) && riskNumber(position.size) > 0))
       throw new TradeBlocked('accountUncertain', 'Не подтверждена открытая позиция, которой управляет агент.');
     return;
   }
+  if (account.entriesBlocked) throw new TradeBlocked('accountUncertain', 'Идёт сверка объёма позиции с исполнениями.');
   const entries = account.orders.filter(isEntryOrder);
   if ([...positions, ...entries].some(unmanaged)) throw new TradeBlocked('accountUncertain', unmanagedOverlap);
-  if (intent.entryPriceDeltaPct !== undefined && positions.some((position) => sameScope(position, intent))) {
-    throw new TradeBlocked('limitReached', 'Для входа с подтверждённой амплитудой нужен свободный слот. На этой стороне уже открыта позиция.');
+  if (intent.action === 'open' && positions.some((position) => sameScope(position, intent))) {
+    throw new TradeBlocked('limitReached', 'Для открытия нужен свободный слот. Увеличение позиции требует отдельного решения.');
   }
   const scopes = new Set([entryScopeKey(intent)]);
   let total = 0n;
@@ -239,7 +269,8 @@ function authorizeAccount(account, config, intent, agentId, planned, preparing =
     total += item.amount;
   }
   const { entryNotionalUsdt, maxTotalNotionalUsdt, maxPositions } = config.limits;
-  const target = riskNotional(entryNotionalUsdt);
+  const increasing = intent.action === 'increase';
+  const target = riskNotional(increasing ? readScaleIn(config)?.notionalUsdt : entryNotionalUsdt);
   const limit = riskNotional(maxTotalNotionalUsdt, false);
   if (!(target > 0n) || !(limit > 0n) || !Number.isSafeInteger(maxPositions) || maxPositions <= 0 || scopes.size > maxPositions)
     throw new TradeBlocked('limitReached', 'Новый вход не укладывается в настроенные лимиты объёма или числа позиций.');
@@ -250,6 +281,8 @@ function authorizeAccount(account, config, intent, agentId, planned, preparing =
   }
   const amount = planned === undefined ? target : riskNotional(planned?.entryNotionalUsdt);
   if (!(amount > 0n)) throw new TradeBlocked('accountUncertain', 'Брокер не подтвердил номинал подготовленной заявки.');
+  if (increasing && ((!preparing && planned === undefined) || amount > target || intent.limitOrder?.quantity !== undefined))
+    throw new TradeBlocked('limitReached', 'Номинал добора не подтверждён или превышает заданный лимит.');
   if (total + amount > limit) {
     const newOrder = planned !== undefined && amount > target && !intent.limitOrder
       ? 'После округления до минимума Bybit заявке нужно до' : 'Новой заявке нужно до';
@@ -615,11 +648,11 @@ export class AgentRuntime {
     if (!this.#canTrade(revision))
       throw new TradeBlocked('tradeNotAuthorized', 'Не подтверждён действующий торговый допуск для этой ревизии.');
     if (this.#operationTask || this.#manualScopes.some((scope) => sameScope(scope, intent)) ||
-        this.#operations.some(({ type, scope }) => (type !== 'preview' && intent.action === 'open') || sameScope(scope, intent)))
+        this.#operations.some(({ type, scope }) => (type !== 'preview' && isEntry(intent.action)) || sameScope(scope, intent)))
       throw new TradeBlocked('entryPaused', 'Ручное управление или операция пользователя временно блокирует действие агента.');
     if (this.#adapter.recovery && !this.#adapter.recovery.canWrite(intent))
       throw new TradeBlocked('accountUncertain', 'Требуется сверка состояния стратегии для этого слота.');
-    if (intent.action === 'open' && (!this.#entryWindowOpen() || !this.#control.command.enabled || this.#control.globalPause.paused || this.#now() >= this.#leaseDeadline))
+    if (isEntry(intent.action) && (!this.#entryWindowOpen() || !this.#control.command.enabled || this.#control.globalPause.paused || this.#now() >= this.#leaseDeadline))
       throw new TradeBlocked('entryPaused', 'Новые входы на паузе или срок разрешения на вход истёк.');
   }
 
@@ -659,6 +692,7 @@ export class AgentRuntime {
   }
 
   #withdrawalReason(revision, order) {
+    if (order.withdrawIncrease) return 'Не подтверждена исходная позиция для добора.';
     if (!this.#control.command.enabled || this.#control.globalPause.paused) return 'Новые входы на паузе.';
     if (!this.#entryWindowOpen()) return 'Окно новых входов истекло.';
     if (Number.isSafeInteger(order.revision) && order.revision !== revision) return 'Опубликована новая ревизия стратегии.';
@@ -913,15 +947,19 @@ export class AgentRuntime {
     const context = sample?.context ?? { agentId: this.#agentId, revision, config };
     const risk = this.#currentRisk(revision);
     const account = risk?.account ?? (accountRuleExits ? undefined : sample?.account);
-    const entryAuthorized = Boolean(sample) && this.#adapter.enforceRisk === true && readPositionRiskLimits(config) !== undefined &&
+    const entryAuthorized = Boolean(sample) && !account?.entriesBlocked && this.#adapter.enforceRisk === true && readPositionRiskLimits(config) !== undefined &&
       risk?.canOpen === true && this.#canTrade(revision) &&
       this.#now() < this.#leaseDeadline && this.#control.command.enabled && !this.#control.globalPause.paused;
-    const slotLimit = entryAuthorized && accountRuleExits && this.#adapter.fullScreener === true ?
+    const slotLimit = entryAuthorized && ((accountRuleExits && this.#adapter.fullScreener === true) || readScaleIn(config)) ?
       entrySlotReason(account, config, this.#agentId) : undefined;
-    const entriesAllowed = entryAuthorized && slotLimit === undefined;
+    const openingsAllowed = entryAuthorized && slotLimit === undefined;
+    const entriesAllowed = openingsAllowed || (entryAuthorized && Boolean(account?.positions?.some((position) =>
+      position.ownerAgentId === this.#agentId && canIncrease(position, config, revision, this.#wallNow()) &&
+      !this.#manualScopes.some((row) => sameScope(row, position)) && !account.orders.some((row) => sameScope(row, position)))));
+    const exposure = readScaleIn(config) ? accountExposure(account, config, this.#agentId) : undefined;
     let proposal, modelStartedAt, modelTotalTokens;
     try { proposal = await this.#adapter.decide({ purpose: 'live', context, account, accountAsOfMs: risk?.accountAsOfMs,
-      manualScopes: this.#manualScopes, signal, entriesAllowed,
+      manualScopes: this.#manualScopes, signal, entriesAllowed, openingsAllowed, ...(exposure && { exposure }),
       onModelStart: () => { modelStartedAt ??= this.#now(); },
       onModelUsage: (count) => {
         if (Number.isSafeInteger(count) && count >= (modelTotalTokens ?? 0) && count <= 10_000_000) modelTotalTokens = count;
@@ -977,7 +1015,7 @@ export class AgentRuntime {
       if (!this.#adapter.enforceRisk || !readPositionRiskLimits(config) || broker?.environment !== config.environment)
         throw new TradeBlocked('riskDataUnavailable', 'Не подтверждены настройки риск-контроля или среда брокера.');
       if (action === 'open' && slotLimit) throw new TradeBlocked('limitReached', slotLimit);
-      if (action === 'open' && !entriesAllowed)
+      if (isEntry(action) && !entriesAllowed)
         throw new TradeBlocked('riskDataUnavailable', 'На момент решения рантайм не подтвердил разрешение на новые входы.');
       if (signal.aborted || !this.#canTrade(revision))
         throw new TradeBlocked('tradeNotAuthorized', 'Торговый допуск для этого решения больше не действует.');
@@ -986,11 +1024,12 @@ export class AgentRuntime {
           (!Number.isFinite(entryPriceDeltaPct) || entryPriceDeltaPct === 0 || Math.abs(entryPriceDeltaPct) > 1e6)) {
         throw new TradeBlocked('dataStale', 'Не подтверждена исходная амплитуда изменения цены для входа.');
       }
-      const refreshEntry = action === 'open' && this.#adapter.refreshF7Entry ?
+      const refreshEntry = isEntry(action) && this.#adapter.refreshF7Entry ?
         () => this.#adapter.refreshF7Entry(proposal) : undefined;
-      const verifyDecision = (atDispatch = false) => {
+      const verifyDecision = (atDispatch = false, current, accountAsOfMs) => {
         let rejection;
         if (this.#adapter.revalidateDecision?.(proposal, { ...(atDispatch && { atDispatch }),
+          ...(action === 'increase' && current && { account: current, accountAsOfMs }),
           onRejection: (detail) => { rejection ??= detail; } }) !== true)
           throw new TradeBlocked('dataStale', rejection ?? 'Cozy не подтвердил данные, на которых основано решение.');
       };
@@ -1001,13 +1040,13 @@ export class AgentRuntime {
         const scopes = sample?.scopes ?? [];
         const source = config.screenerConfigs === undefined && screener === 'Скринер' ? scopes[0] : findScope(scopes, screener);
         if (!source) throw new TradeBlocked('dataStale', 'Не найдена выборка скринера, на которой основано решение.');
-        if (action === 'open' && !sample.originalCandidates.has(symbolSourceKey(source, symbol)))
+        if (isEntry(action) && !sample.originalCandidates.has(symbolSourceKey(source, symbol)))
           throw new TradeBlocked('dataStale', 'Тикер отсутствовал в исходной выборке скринера.');
         verifyDecision();
       }
-      const verifyPineBeforeSending = action === 'open' && Array.isArray(config.customIndicators) && config.customIndicators.length > 0;
+      const verifyPineBeforeSending = isEntry(action) && Array.isArray(config.customIndicators) && config.customIndicators.length > 0;
       const matches = action !== 'open' ? account?.positions?.filter((row) => row.ownerAgentId === this.#agentId &&
-        row.symbol === symbol && row.side === desiredSide && (!accountExit || sameScope(row, proposal))) : undefined;
+        row.symbol === symbol && row.side === desiredSide && ((!accountExit && action !== 'increase') || sameScope(row, proposal))) : undefined;
       let scopeRejection;
       const scope = action === 'open' ?
         await broker.resolveScope?.({ config, symbol, direction, onRejection: (detail) => { scopeRejection ??= detail; } }) :
@@ -1015,12 +1054,13 @@ export class AgentRuntime {
       if (!hasScope(scope) || scope.symbol !== symbol)
         throw new TradeBlocked('accountUncertain', scopeRejection ?? (action === 'open'
           ? 'Не удалось подтвердить режим и нужную сторону позиции по этому тикеру.'
-          : 'Не найдена однозначно подтверждённая позиция агента для закрытия.'));
+          : 'Не найдена однозначно подтверждённая позиция агента для этой операции.'));
       const intent = { action, symbol, positionIdx: scope.positionIdx,
         ...(limitOrder && { limitOrder }),
-      ...(action === 'open' ? { side: desiredSide, notionalUsdt: config.limits.entryNotionalUsdt,
+      ...(isEntry(action) ? { side: desiredSide,
+        notionalUsdt: action === 'increase' ? readScaleIn(config)?.notionalUsdt : config.limits.entryNotionalUsdt,
         ...(entryPriceDeltaPct !== undefined && { entryPriceDeltaPct }),
-        ...(['continuation', 'reversal'].includes(setup) && { entrySetup: setup }) } : {
+        ...(action === 'open' && ['continuation', 'reversal'].includes(setup) && { entrySetup: setup }) } : {
         reduceOnly: true, ...(accountExit && proposal.profitExit !== undefined && { profitExit: proposal.profitExit }),
       }) };
       this.#assertLiveWrite(revision, intent);
@@ -1032,11 +1072,13 @@ export class AgentRuntime {
         if (signal.aborted || !this.#entryWindowOpen())
           throw new TradeBlocked('tradeNotAuthorized', 'Решение отменено или истекло торговое окно.');
         this.#assertLiveWrite(revision, intent);
-        if (verifyPineBeforeSending || refreshEntry) verifyDecision(Boolean(refreshEntry && !preparing));
+        if (verifyPineBeforeSending || refreshEntry || action === 'increase')
+          verifyDecision(Boolean(!preparing && (refreshEntry || action === 'increase')), current, preparing ? preparedAtMs : submissionAtMs);
         authorizeAccount(current, config, intent, this.#agentId, planned, preparing);
-        if (action === 'open' && (!this.#assess(config, current).canOpen || this.#currentRisk(revision)?.exits.length))
+        if (action === 'increase') checkIncrease(scope, current, intent, config, revision, this.#wallNow());
+        if (isEntry(action) && (!this.#assess(config, current).canOpen || this.#currentRisk(revision)?.exits.length))
           throw new TradeBlocked('riskDataUnavailable', 'Риск-контроль не разрешил новый вход при текущем состоянии счёта.');
-        if (action !== 'open' && !current.positions.some((row) =>
+        if (!isEntry(action) && !current.positions.some((row) =>
           limitOrder ? samePosition(scope, row) : sameScope(row, intent) && row.ownerAgentId === this.#agentId && row.side === desiredSide))
           throw new TradeBlocked('accountUncertain', 'Позиция агента для закрытия больше не подтверждается в снимке счёта.');
         if (accountExit) {
@@ -1149,7 +1191,7 @@ export class AgentRuntime {
       time: additional.startedAt,
     };
     const metrics = new Set(decision.requiredMetrics ?? []);
-    if (action === 'open' && source) {
+    if (isEntry(action) && source) {
       metrics.add('current_price');
       for (const { metric } of source.config.filters) metrics.add(metric);
       const sortMetric = source.config.sort?.metric;
@@ -1162,27 +1204,32 @@ export class AgentRuntime {
       ...(Number.isFinite(observedAt) && observedAt <= this.#wallNow() ? { observedAt: new Date(observedAt).toISOString() } : {}),
     });
     if (!SUBMIT_ACTIONS.includes(action) || config.mode !== 'trade') return;
-    const fixedExit = action !== 'open' && decision.limitOrder !== undefined;
-    const intendedPosition = fixedExit && account?.ready === true && Array.isArray(account.positions) && account.positions.find((row) =>
+    const fixedExit = !isEntry(action) && decision.limitOrder !== undefined;
+    const intendedPosition = (fixedExit || action === 'increase') && account?.ready === true && Array.isArray(account.positions) && account.positions.find((row) =>
       row.ownerAgentId === this.#agentId && sameScope(row, decision));
     let preparedAccount;
     const checkAuthorization = (currentAccount, planned, preparing) => {
       const now = this.#now();
       if (this.#closed || this.#control.revision !== revision || this.#stopped() ||
           this.#manualScopes.some((scope) => sameScope(scope, decision)) ||
-          this.#operations.some(({ type, scope }) => (type !== 'preview' && action === 'open') || sameScope(scope, decision)) ||
-          (action === 'open' && (!this.#entryWindowOpen() || !this.#control.command.enabled || this.#control.globalPause.paused)))
+          this.#operations.some(({ type, scope }) => (type !== 'preview' && isEntry(action)) || sameScope(scope, decision)) ||
+          (isEntry(action) && (!this.#entryWindowOpen() || !this.#control.command.enabled || this.#control.globalPause.paused)))
         throw new TradeBlocked('entryPaused');
       if (now >= this.#tradeAuthorizationDeadline) throw new TradeBlocked('tradeNotAuthorized');
       if (now >= this.#pollDeadline) throw new TradeBlocked('entryPaused');
-      if (action === 'open' && now >= this.#leaseDeadline) throw new TradeBlocked('entryPaused');
+      if (isEntry(action) && now >= this.#leaseDeadline) throw new TradeBlocked('entryPaused');
       authorizeAccount(currentAccount, config, decision, this.#agentId, planned, preparing);
+      if (action === 'increase') {
+        if (!this.#adapter.enforceRisk || !intendedPosition)
+          throw new TradeBlocked('riskDataUnavailable');
+        checkIncrease(intendedPosition, currentAccount, decision, config, revision, this.#wallNow());
+      }
       if (fixedExit && (!intendedPosition || !currentAccount.positions.some((row) => samePosition(intendedPosition, row)))) {
         throw new TradeBlocked('accountUncertain', 'Позиция агента для лимитного выхода изменилась во время подготовки заявки.');
       }
-      if (action === 'open' && this.#adapter.enforceRisk && !this.#assess(config, currentAccount).canOpen)
+      if (isEntry(action) && this.#adapter.enforceRisk && !this.#assess(config, currentAccount).canOpen)
         throw new TradeBlocked('riskDataUnavailable');
-      if (!source || (action === 'open' && !candidate) || [...metrics].some((metric) => !observations?.row ||
+      if (!source || (isEntry(action) && !candidate) || [...metrics].some((metric) => !observations?.row ||
           freshObservation(observations.market, observations.row, metric, this.#now() - observations.time) === undefined))
         throw new TradeBlocked('dataStale');
     };
@@ -1196,7 +1243,7 @@ export class AgentRuntime {
       await broker.submit({ intent: {
         action, symbol, positionIdx,
         ...(decision.limitOrder && { limitOrder: decision.limitOrder }),
-        ...(action === 'open' ? { side: decision.side, notionalUsdt: config.limits.entryNotionalUsdt } : { reduceOnly: true }),
+        ...(isEntry(action) ? { side: decision.side, notionalUsdt: action === 'increase' ? readScaleIn(config)?.notionalUsdt : config.limits.entryNotionalUsdt } : { reduceOnly: true }),
       }, config, revision, decisionId: id, authorize, report });
     } catch (error) {
       await this.#recordTradeFailure(revision, id, symbol, error);

@@ -36,9 +36,9 @@ export function readF7Signals({ screeners, response }, { pair, nowMs, maxAgeMs, 
   return signals;
 }
 
-export async function scanF7Candidates({ context, occupied, minEntryDeviationPct, now, agentId, signal,
+export async function scanF7Candidates({ context, eligible, minEntryDeviationPct, now, agentId, signal,
   readPine, pair, maxAgeMs, isColumnCurrent, offset }) {
-  const screeners = selectCountertrendRows(context, now(), minEntryDeviationPct, occupied);
+  const screeners = selectCountertrendRows(context, now(), minEntryDeviationPct, eligible);
   const { batches, nextOffset } = await collectStrategyPine({ screeners, watchlist: [] }, {
     agentId, readPine, signal, offset, timeoutMs: scanBudgetMs,
   });
@@ -66,7 +66,7 @@ export async function scanF7Candidates({ context, occupied, minEntryDeviationPct
 
 // Keep failed rechecks out of the model's candidate list and the corresponding market tool scopes.
 export function retainConfirmedF7(input, fullInput, confirmed) {
-  const owned = new Set(input.positions.map(({ symbol }) => symbol));
+  const owned = new Set(input.config.limits.scaleIn ? [] : input.positions.map(({ symbol }) => symbol));
   for (const [index, screener] of input.screeners.entries()) {
     const retain = ({ symbol }) => owned.has(symbol) || confirmed.has(key(screener.name, symbol));
     const retained = screener.rows.filter(retain);

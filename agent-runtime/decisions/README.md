@@ -10,6 +10,8 @@ For the public platform, set `COZY_API_ORIGIN=https://cozy.marketmaking.tech` in
 
 The `reversal` label requires two conditions. The active revision must define the numeric parameter `AllowReversal = 1`, and the local plan's `reversalEntryCriteria` must quote the reversal condition from that revision's `entryCriteria` verbatim. The active strategy governs how the F7 signal and signed price deviation are evaluated. If the strategy defines an entry without a specific setup, it receives `setup: null`. The `countertrendExit` calculation uses the saved deviation at entry. [Prepare a strategy plan](../../references/trading.md#launch-the-trading-runtime)
 
+With [scale-ins](../../references/trading.md#scale-into-positions) enabled, Codex checks exits first. An eligible position carries `scaleIn` with its opening revision, add count, first entry price and last entry fill time. The model also sees the reserved and remaining notional in `exposure` when available. `entriesAllowed` can stay true when `openingsAllowed` is false because an `increase` uses an existing slot. Each add needs a fresh same-direction signal from the screener, including both F7 readings when configured.
+
 ## Measure a run without placing orders
 
 After `npm ci`, run the command from the repository root with Codex already signed in.

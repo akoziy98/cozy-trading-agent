@@ -4,6 +4,9 @@ import { isAbsolute } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { BybitRequestError, createBybitV5 } from './v5-client.mjs';
 import { isEntryPriceDeltaPct, openBrokerLedger } from './ledger.mjs';
+import { canIncrease, readScaleIn } from '../../agent-runtime/scale-in.mjs';
+import { insideCountertrendStop } from '../../agent-runtime/decisions/countertrend-exit.mjs';
+import { createScaleInState } from './scale-in-state.mjs';
 import { OrderPolicyError, planOrderWithRisk } from './order-policy.mjs';
 
 const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
@@ -378,6 +381,17 @@ export async function createBybitBroker({
   const api = client ?? createBybitV5({ environment, apiKey, apiSecret, fetchImpl, now });
   const ledger = await openBrokerLedger({ stateDirectory, identity: [environment, accountUid, agentId].join(':') });
   const accountFingerprint = sha(`${environment}:${accountUid}`);
+  const scaleIn = createScaleInState({ stateDirectory, accountFingerprint, environment, agentId });
+  let scaleInUnavailable = false;
+  async function observeScaleIn(record, outcome) {
+    try { await scaleIn.observe(record, outcome, api); return true; }
+    catch {
+      // Keep the durable intent pending for replay. A broken scale-in store
+      // must not suppress the independent account loss/time stop.
+      scaleInUnavailable = true;
+      return false;
+    }
+  }
   const prefix = 'cz' + sha(agentId).slice(0, 10);
   const linkFor = (decisionId) => prefix + sha(decisionId).slice(0, 24);
   const ownLink = (link) => valid(link, LINK) && link.startsWith(prefix) && ledger.has(createRef(link));
@@ -451,6 +465,7 @@ export async function createBybitBroker({
         await completeOutcome(record, outcome);
       } else if (resting && listed && outcome && !outcome.terminal) {
         await rememberRestingOutcome(record, outcome);
+        await observeScaleIn(record, outcome);
         working.set(record.orderLinkId, { ...record, orderId: outcome.orderId });
         if (!record.body.reduceOnly && positive(outcome.filledQuantity)) {
           const entry = entryProof(record, outcome);
@@ -505,6 +520,7 @@ export async function createBybitBroker({
   async function completeOutcome(record, outcome) {
     const { body, preparedAt } = record;
     const receipt = strategyTracking ? strategyReceipt(outcome, record) : undefined;
+    if (!await observeScaleIn(record, outcome)) return;
     if (record.kind === 'create') recordExecutionTiming(record, outcome);
     if (record.kind !== 'create' || !body || !Number.isSafeInteger(preparedAt)) return ledger.complete(record.ref, undefined, false, receipt);
     if (body.reduceOnly) {
@@ -513,6 +529,9 @@ export async function createBybitBroker({
       return ledger.complete(record.ref, positionClosed ? null : undefined, false, receipt);
     }
     if (!positive(outcome.filledQuantity)) return ledger.complete(record.ref, undefined, false, receipt);
+    // An add cannot replace the original entry proof or restart the holding clock.
+    if (record.scaleInTradeId && record.scaleInTradeId !== record.decisionId)
+      return ledger.complete(record.ref, undefined, false, receipt);
     return ledger.complete(record.ref, entryProof(record, outcome) ?? null, false, receipt);
   }
 
@@ -668,6 +687,9 @@ export async function createBybitBroker({
       current.every((row) => previous.some((item) =>
         sameScope(row, item) && row.side === item.side && sameDecimal(row.size, item.size) &&
         (scope.profitExit === undefined || !sameScope(row, scope) || sameDecimal(row.entryPrice, item.entryPrice)) &&
+        (scope.action !== 'increase' || !sameScope(row, scope) || (row.openedAtMs === item.openedAtMs &&
+          sameDecimal(row.entryPrice, item.entryPrice) && (item.entryPriceDeltaPct === undefined ||
+            insideCountertrendStop(item, row.markPrice)))) &&
         (row.openedAtMs === undefined || item.openedAtMs === undefined || row.openedAtMs === item.openedAtMs)));
   }
 
@@ -715,6 +737,7 @@ export async function createBybitBroker({
     let verifiedOrders, working;
     try {
       await verifyAccount();
+      scaleInUnavailable = false;
       const pending = ledger.pending();
       const resting = pending.some((record) => record.kind === 'create' && isResting(record.body));
       let orders, positions, state;
@@ -750,12 +773,24 @@ export async function createBybitBroker({
         }
       }
       const checkedOrders = readOrders(orders, positionMode, ownLink, agentId, undefined, working, checkedPositions);
+      let entriesBlocked;
+      try { entriesBlocked = await scaleIn.project(checkedPositions, checkedOrders, ledger.pending(), observedAt, api); }
+      catch { scaleInUnavailable = true; }
+      for (const order of checkedOrders) {
+        const record = working.get(order.orderLinkId);
+        if (!record?.scaleInTradeId || record.scaleInTradeId === record.decisionId || order.reduceOnly) continue;
+        const pos = checkedPositions.find((row) => sameScope(row, order) && row.side === order.side);
+        if (scaleInUnavailable || pos?.scaleIn?.tradeId !== record.scaleInTradeId || pos.scaleIn.mismatch ||
+            !readScaleIn(config) || (pos.entryPriceDeltaPct !== undefined && !insideCountertrendStop(pos, pos.markPrice)))
+          order.withdrawIncrease = true;
+      }
       const positionOutOfDate = checkedOrders.some((order) => order.intent === 'entry' && positive(order.filledQuantity) &&
         !checkedPositions.some((position) => sameScope(position, order) && position.side === order.side &&
           decimalUnits(position.size) >= decimalUnits(order.filledQuantity)));
       const expired = accountAgeIssue(startedAt);
       const unreadyReason = state.resolved && !positionOutOfDate ? expired : 'Итог предыдущей заявки ещё не подтверждён.';
       return { snapshot: { ...empty, positions: checkedPositions, orders: checkedOrders, ready: !unreadyReason,
+        ...((entriesBlocked || scaleInUnavailable) && { entriesBlocked: true }),
         ...(working.size > 0 && !expired && { ordersReady: true }) },
         startedAt, working, unreadyReason, verified: true, stale: Boolean(expired && unreadyReason === expired) };
     } catch (error) {
@@ -784,9 +819,16 @@ export async function createBybitBroker({
       explanation: ['Cozy не отправил заявку.', detail, safeRequestDiagnostic(error)].filter(Boolean).join(' ') });
     if (!valid(decisionId, UUID) || typeof authorize !== 'function' ||
         config?.mode !== 'trade' || config.environment !== environment || !valid(intent?.symbol, SYMBOL) ||
-        !hasPositionIdx(positionMode, intent.positionIdx) || !['open', 'close', 'reduce'].includes(intent.action) ||
+        !hasPositionIdx(positionMode, intent.positionIdx) || !['open', 'increase', 'close', 'reduce'].includes(intent.action) ||
         (revision !== undefined && (!Number.isSafeInteger(revision) || revision < 1))) {
       await rejectBeforeSend('Неверные параметры решения, тикера, слота позиции или торговой среды.');
+      return;
+    }
+    const increasing = intent.action === 'increase';
+    const entry = increasing || intent.action === 'open';
+    const trackOpen = !strategyTracking && intent.action === 'open' && readScaleIn(config) !== undefined;
+    if ((increasing && (strategyTracking || !readScaleIn(config))) || ((increasing || trackOpen) && !revision)) {
+      await rejectBeforeSend('Для доборов нужны разрешённые параметры и подтверждённая ревизия.');
       return;
     }
     const entryPriceDeltaPct = intent.action === 'open' ? intent.entryPriceDeltaPct : undefined;
@@ -842,6 +884,7 @@ export async function createBybitBroker({
     const connectionAgeIssue = () => confirmedAt === undefined ? undefined :
       accountAgeIssue(confirmedAt, 'Подтверждение подключения Cozy');
     let preflightStep = account.unreadyReason ?? connectionAgeIssue();
+    if (entry && account.snapshot.entriesBlocked) preflightStep = 'Не удалось сверить учёт исполнений с позицией.';
     if (!account.snapshot.ready || preflightStep) {
       await rejectBeforeSend(preflightStep ?? 'Не удалось сверить счёт Bybit.');
       return;
@@ -849,7 +892,7 @@ export async function createBybitBroker({
 
     // Cancel only agent-owned resting limits before an immediate close. An entry
     // could add exposure in the same slot and a closer reduce-only limit can cap the IOC.
-    if (intent.action === 'close' && !explicit && !profitExit &&
+    if (intent.action === 'close' && !explicit &&
         account.snapshot.positions.some((position) => sameScope(position, intent))) {
       const scoped = account.snapshot.orders.filter((order) => sameScope(order, intent));
       if (strategyTracking && scoped.length) {
@@ -857,7 +900,8 @@ export async function createBybitBroker({
         return;
       }
       if (!scoped.some((order) => !order.reduceOnly && !account.working.has(order.orderLinkId))) {
-        for (const order of scoped.filter((item) => account.working.has(item.orderLinkId))) {
+        for (const order of scoped.filter((item) => account.working.has(item.orderLinkId) &&
+            (!profitExit || (!item.reduceOnly && account.working.get(item.orderLinkId).scaleInTradeId)))) {
           const outcome = await cancel({ order, operationId: decisionId, config, authorize: () => authorize(account.snapshot) },
             { restingOnly: true, account });
           if (!['cancelled', 'filled'].includes(outcome.status)) {
@@ -877,11 +921,19 @@ export async function createBybitBroker({
 
     const instrument = parameters.value;
     const effectiveMode = intent.positionIdx === 0 ? 'oneWay' : 'hedge';
-    const position = profitExit ? snapshot.positions.find((row) => sameScope(row, intent)) : undefined;
+    const position = snapshot.positions.find((row) => sameScope(row, intent));
     const quoteOptions = profitExit ? { depth: profitExitBookDepth } : undefined;
     let body, entryNotionalUsdt, ticker, plannedSlippageBps, profitExitQuote;
     try {
       preflightStep = 'Не удалось сверить позицию или активные заявки Bybit перед отправкой.';
+      if (trackOpen) scaleIn.enable();
+      if (increasing) {
+        preflightStep = 'Не удалось подтвердить исходную сделку, исполнения, паузу и лимит доборов.';
+        if (position?.ownerAgentId !== agentId || position.side !== intent.side ||
+            !canIncrease(position, config, revision, now()) || snapshot.orders.some((row) => sameScope(row, intent)) ||
+            !(await scaleIn.verify(position, api, now())))
+          throw new BybitBrokerError('Scale-in evidence is incomplete');
+      }
       const exact = { symbol: intent.symbol };
       const readingOrders = api.getOpenOrders(exact);
       const [orders, positions] = snapshot.orders.some((order) => order.symbol === intent.symbol && order.timeInForce)
@@ -891,11 +943,17 @@ export async function createBybitBroker({
       // Working entries still conflict with a close because they can increase or recreate exposure.
       if (!scopeMatches(positions, snapshot, intent, effectiveMode) ||
           currentOrders.some((order) => sameScope(order, intent) &&
-            (!order.reduceOnly || (intent.action === 'open' && order.ownerAgentId !== agentId))) ||
+            (increasing || !order.reduceOnly || (intent.action === 'open' && order.ownerAgentId !== agentId))) ||
           snapshot.orders.some((order) => order.symbol === intent.symbol && !order.reduceOnly && order.timeInForce &&
             !currentOrders.some((row) => row.orderId === order.orderId && row.filledQuantity === order.filledQuantity))) {
         preflightStep = 'Позиция или активные заявки Bybit изменились во время подготовки заявки или не прошли сверку.';
         throw new BybitBrokerError('Bybit position or working orders changed before dispatch');
+      }
+      if (increasing) {
+        const latest = readPositions(positions, effectiveMode, agentId, intent.symbol, now()).find((row) => sameScope(row, intent));
+        // Retain the proven trade identity, but use the freshest account facts for risk/exit checks.
+        delete position.unrealizedPnlUsdt;
+        Object.assign(position, latest);
       }
       snapshot.orders = [...snapshot.orders.filter((order) => order.symbol !== intent.symbol), ...currentOrders];
       if (intent.action === 'open' && snapshot.positions.some((item) => sameScope(item, intent))) {
@@ -924,6 +982,11 @@ export async function createBybitBroker({
       preflightStep = 'Не удалось подготовить параметры заявки.';
       ({ body, entryNotionalUsdt, profitExitQuote } = planOrderWithRisk({ intent, config, account: snapshot, instrument, ticker,
         positionMode: effectiveMode, slippageBps: plannedSlippageBps, orderLinkId, agentId, takerFeeRate: fee.value }));
+      if (increasing && position.entryPriceDeltaPct !== undefined && ![position.markPrice, body.price,
+        intent.side === 'Buy' ? ticker.ask1Price : ticker.bid1Price].every((price) => insideCountertrendStop(position, price))) {
+        preflightStep = 'Цена добора вышла за исходную границу стопа.';
+        throw new BybitBrokerError('Scale-in beyond the original stop');
+      }
     } catch (error) {
       await rejectBeforeSend(safeOrderPolicyDiagnostic(error, intent, instrument, ticker, position) ?? preflightStep, error);
       return;
@@ -935,7 +998,9 @@ export async function createBybitBroker({
       return report({ ...event, explanation: [event.explanation, detail].filter(Boolean).join(' ') });
     }
 
+    const scaleInTradeId = trackOpen ? decisionId : revision && position?.scaleIn?.tradeId;
     const record = { ref, kind: 'create', symbol: intent.symbol, orderLinkId, decisionId, body, preparedAt: ticker.serverTime,
+      ...(scaleInTradeId && { scaleInTradeId }),
       ...(revision !== undefined && { revision }),
       ...(isResting(body) && entryNotionalUsdt !== undefined && { entryNotionalUsdt }),
       ...(intent.action === 'open' && entrySetups.has(intent.entrySetup) && { entrySetup: intent.entrySetup }),
@@ -947,7 +1012,7 @@ export async function createBybitBroker({
     try {
       // Run the optional entry refresh after all network reads and staging. The
       // synchronous transport guard below still checks quote age and authorization.
-      if (intent.action === 'open' && refreshEntry && await refreshEntry() !== true) {
+      if (entry && refreshEntry && await refreshEntry() !== true) {
         dispatchStep = 'Не удалось повторно подтвердить сигнал входа перед отправкой.';
         throw new BybitBrokerError('Entry signal changed during preflight');
       }
@@ -961,7 +1026,7 @@ export async function createBybitBroker({
           throw new BybitBrokerError('Bybit order failed its final checks before dispatch');
         }
         dispatchStep = 'Cozy не подтвердил окончательный допуск к операции.';
-        if (intent.action === 'open') requireAuthorization(authorize, snapshot, { entryNotionalUsdt });
+        if (entry) requireAuthorization(authorize, snapshot, { entryNotionalUsdt });
         else requireAuthorization(authorize, snapshot);
         if (typeof onTiming === 'function') {
           pendingTiming.set(ref, onTiming);
@@ -1003,6 +1068,7 @@ export async function createBybitBroker({
     const final = await lookup(accepted ? { ...record, orderId: acknowledgement.orderId } : record);
     if (final) await rememberRestingOutcome(record, final);
     if (final?.terminal) await completeOutcome(record, final);
+    else if (final) await observeScaleIn(record, final);
     if (final && (!accepted || final.status !== 'accepted')) {
       const resting = isResting(body);
       await reportOrder({
@@ -1183,7 +1249,7 @@ export async function createBybitBroker({
       await work;
       await Promise.all(executionTimingReads);
       await Promise.allSettled(reportingEvents.values());
-      await ledger.close?.();
+      try { scaleIn.close(); } finally { await ledger.close?.(); }
     },
   };
 }

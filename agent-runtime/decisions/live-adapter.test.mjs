@@ -897,3 +897,161 @@ test('all supported outputs of a strategy reach the model without truncating the
   assert.equal('columns' in f.calls[0].input.pine.screeners[0], false);
   assert.equal(result.action, 'open');
 });
+
+const scaleIn = { maxAdds: 2, notionalUsdt: 6, cooldownSeconds: 30 };
+const addLimits = { maxPositions: 1, maxTotalNotionalUsdt: 60, entryNotionalUsdt: 20, scaleIn };
+const addConfig = { ...config, name: 'Позиция', limits: addLimits };
+const tracked = { ...restingPosition, openedAtMs: stamp - 120_000, entryPrice: '9.95', markPrice: '10', notionalUsdt: '40',
+  scaleIn: { revision: 2, adds: 1, lastFillAtMs: stamp - 30_000, firstEntryPrice: '10' } };
+const increase = { ...open, action: 'increase', setup: null, requiredMetrics: ['current_price'] };
+const addArgs = { context: restingContext(2, addConfig), account: { ...restingAccount, positions: [tracked] },
+  accountAsOfMs: stamp, entriesAllowed: true, openingsAllowed: false };
+
+test('only an opted-in revision can increase a matched slot at capacity and models see no private ledger fields', async (t) => {
+  const schemas = [];
+  let answer = increase;
+  const f = fixture(t, { inspectSchema: (schema) => schemas.push(schema), decide: () => answer });
+  const position = { ...tracked, scaleIn: { ...tracked.scaleIn, tradeId: 'private-trade' } };
+  const current = { ...addArgs, account: { ...addArgs.account, positions: [position] } };
+  const proposal = await f.adapter.decide({ ...current,
+    exposure: { reservedNotionalUsdt: '5.1', remainingNotionalUsdt: '14.9', accountId: 'private-account' } });
+  assert.equal(proposal.action, 'increase');
+  assert.equal(proposal.positionIdx, 1);
+  assert.equal(f.adapter.revalidateDecision(proposal, current), true);
+  assert.equal(f.adapter.revalidateDecision(proposal, addArgs), false, 'the original trade ID must still match');
+  const blocked = { ...position, scaleIn: { ...position.scaleIn, blocked: true } };
+  assert.equal(f.adapter.revalidateDecision(proposal, { ...current, account: { ...current.account, positions: [blocked] } }), false);
+  assert(schemas[0].properties.action.enum.includes('increase'));
+  const { input } = f.calls[0];
+  assert.equal(input.entriesAllowed, true);
+  assert.equal(input.openingsAllowed, false);
+  assert.deepEqual(input.positions[0].scaleIn, tracked.scaleIn);
+  assert.deepEqual(input.config.limits.scaleIn, scaleIn);
+  assert.deepEqual(input.exposure, { reservedNotionalUsdt: '5.1', remainingNotionalUsdt: '14.9' });
+  assert.doesNotMatch(JSON.stringify(input), /private-trade|private-account/);
+  answer = { ...increase, action: 'open', direction: 'short' };
+  assert.equal((await f.adapter.decide(addArgs)).action, 'wait');
+  answer = increase;
+  assert.equal((await f.adapter.decide({ ...addArgs, context: restingContext(3, { ...addConfig, limits: {} }) })).action, 'wait');
+  assert.deepEqual(schemas.at(-1), decisionOutputSchema);
+});
+
+test('increase requires proof for the precise side and revision, a free order slot, available step and cooldown', async (t) => {
+  let answer = increase;
+  const f = fixture(t, { inspectSchema() {}, decide: () => answer });
+  const evaluate = async (positions, extra) => (await f.adapter.decide({ ...addArgs,
+    account: { ...addArgs.account, positions }, ...extra })).action;
+  assert.equal(await evaluate([tracked]), 'increase');
+  const malformed = { ...tracked, positionIdx: 2, size: '0' };
+  const exact = await f.adapter.decide({ ...addArgs, account: { ...addArgs.account, positions: [malformed, tracked] } });
+  assert.equal(exact.positionIdx, 1, 'a skipped invalid slot cannot supply the position index');
+  for (const patch of [{ ownerAgentId: 'foreign' }, { side: 'Sell', positionIdx: 2 }, { size: '0' }, { scaleIn: undefined },
+    ...[{ revision: 1 }, { adds: 2 }, { lastFillAtMs: stamp - 29_999 }, { blocked: true }].map((alter) => ({
+      scaleIn: { ...tracked.scaleIn, ...alter },
+    }))]) assert.equal(await evaluate([{ ...tracked, ...patch }]), 'wait', JSON.stringify(patch));
+  assert.equal(await evaluate([tracked, tracked]), 'wait');
+  assert.equal(await evaluate([tracked, { ...tracked, positionIdx: 0 }]), 'wait');
+  assert.equal(await evaluate([tracked], { manualScopes: [restingPosition] }), 'wait');
+  assert.equal(await evaluate([tracked], { accountAsOfMs: stamp - 5_001 }), 'wait');
+  assert.equal(await evaluate([tracked], { entriesAllowed: false }), 'wait');
+  assert.equal(await evaluate([tracked], { account: { ...addArgs.account, orders: [{ ...restingPosition, open: true }] } }), 'wait');
+  assert.equal(await evaluate([tracked], { context: { ...addArgs.context, market: context(stamp, { count: 9 }).market } }), 'wait');
+  for (const change of [{ direction: 'short' }, { requiredMetrics: ['market_din'] }, { setup: 'reversal' },
+    { requiredMetrics: ['current_price', 'not_a_metric'] }, { positionIdx: 1 }, { action: 'open' }]) {
+    answer = { ...increase, ...change };
+    assert.equal(await evaluate([tracked], { openingsAllowed: true }), 'wait', JSON.stringify(change));
+  }
+});
+
+test('resting increases use the configured size and recheck the complete entry evidence', async (t) => {
+  const args = { ...addArgs, context: restingContext(2, { ...restingConfig, limits: addLimits }) };
+  let answer = { ...increase, limitOrder: { ...passiveEntry.limitOrder, quantity: null }, orderId: null };
+  const f = fixture(t, { inspectSchema() {}, decide: () => answer });
+  const proposal = await f.adapter.decide(args);
+  assert.equal(proposal.action, 'increase');
+  assert.deepEqual(proposal.limitOrder, { price: '9.5', timeInForce: 'PostOnly' });
+  assert.equal(f.adapter.revalidateDecision(proposal, args), true);
+  assert.equal(f.adapter.revalidateDecision(proposal, { ...args, account: { ...args.account, positions: [] } }), false);
+  answer = { ...answer, limitOrder: passiveEntry.limitOrder };
+  assert.equal((await f.adapter.decide(args)).action, 'wait');
+  answer = { ...increase, limitOrder: null, orderId: null };
+  const old = structuredClone(args);
+  old.context.market.rows[0].sources.frequency_feature = { asOfMs: stamp - 30_000, ageMs: 30_000, status: 'fresh' };
+  const delayed = fixture(t, { inspectSchema() {}, decide() { delayed.setTime(stamp + 1); return answer; } });
+  const late = await delayed.adapter.decide(old);
+  assert.equal(late.action, 'increase');
+  assert.equal(delayed.adapter.revalidateDecision(late, old), false);
+});
+
+test('countertrend increases require another valid signal and cannot reset the original deviation, stop or clock', async (t) => {
+  const active = { ...countertrendConfig, limits: addLimits, customParameters: [
+    ...countertrendConfig.customParameters, ...restingConfig.customParameters,
+  ] };
+  const { metrics, historySamples, countertrendExit } = countertrendPlan;
+  const strategyPreparation = buildStrategyPreparation({ metrics, historySamples, countertrendExit },
+    { agentId, revision: 2, config: active });
+  const position = { ...tracked, entryPriceDeltaPct: -2 };
+  let answer = increase;
+  const f = fixture(t, { strategyPreparation, inspectSchema() {}, decide: () => answer });
+  const args = (patch, deviation = -3) => ({ ...addArgs, context: { ...countertrendContext(stamp, deviation), config: active },
+    account: { ...addArgs.account, positions: [{ ...position, ...patch }] } });
+  const result = await f.adapter.decide(args());
+  assert.equal(result.action, 'increase');
+  assert.deepEqual(result.requiredMetrics, ['current_price', 'price_delta_per']);
+  assert.equal(result.entryPriceDeltaPct, undefined);
+  assert.equal(f.adapter.revalidateDecision(result, args()), true);
+  assert.equal(f.adapter.revalidateDecision(result, args({ markPrice: '9.8' })), false);
+  assert.equal(f.adapter.revalidateDecision(result, args({ markPrice: '10.1' })), false);
+  for (const deviation of [-1.999, 3]) assert.equal((await f.adapter.decide(args({}, deviation))).action, 'wait');
+  for (const patch of [{ markPrice: '9.8' }, { entryPriceDeltaPct: undefined }, { openedAtMs: stamp - 86_400_000 }]) {
+    assert.equal((await f.adapter.decide(args(patch))).action, 'wait');
+  }
+  answer = { ...increase, limitOrder: { price: '9.8', quantity: null, timeInForce: 'GTC' } };
+  assert.equal((await f.adapter.decide(args())).action, 'wait');
+  answer = { ...answer, limitOrder: { ...answer.limitOrder, price: '9.800000000000000001' } };
+  assert.equal((await f.adapter.decide(args())).action, 'increase');
+  const stop = await f.adapter.decide(args({ markPrice: '9.8', openedAtMs: stamp - 3_600_000 }));
+  assert.equal(stop.action, 'close');
+  assert.equal(stop.profitExit, undefined);
+  assert.equal((await f.adapter.decide(args({ markPrice: '10.1' }))).action, 'close');
+});
+
+test('at dispatch an ordinary increase rechecks the age of the signal and its uncited screener filter', async (t) => {
+  const f = fixture(t, { inspectSchema() {}, decide: () => increase });
+  for (const name of ['prices', 'frequency_feature']) {
+    f.setTime(stamp);
+    const args = structuredClone(addArgs);
+    args.context.market.rows[0].sources[name] = { asOfMs: stamp - 29_000, ageMs: 29_000, status: 'fresh' };
+    const proposal = await f.adapter.decide(args);
+    assert.equal(proposal.action, 'increase');
+    const verify = (delay) => {
+      f.setTime(stamp + delay);
+      return f.adapter.revalidateDecision(proposal, { ...args, atDispatch: true, accountAsOfMs: stamp + delay });
+    };
+    assert.equal(verify(1_000), true, name);
+    assert.equal(verify(1_001), false, name);
+  }
+});
+
+test('a newly triggered countertrend exit on another managed slot takes priority over an increase', async (t) => {
+  const active = { ...countertrendConfig, limits: { ...addLimits, maxPositions: 2 } };
+  const { metrics, historySamples, countertrendExit } = countertrendPlan;
+  const strategyPreparation = buildStrategyPreparation({ metrics, historySamples, countertrendExit },
+    { agentId, revision: 2, config: active });
+  const f = fixture(t, { strategyPreparation, inspectSchema() {}, decide: () => increase });
+  const position = { ...tracked, entryPriceDeltaPct: -2 };
+  const other = { ...position, symbol: 'BTCUSDT', openedAtMs: stamp - 3_600_000 };
+  const account = (patch) => ({ ...addArgs.account, positions: [position, { ...other, ...patch }] });
+  const args = { ...addArgs, context: { ...countertrendContext(stamp, -3), config: active }, account: account() };
+  const proposal = await f.adapter.decide(args);
+  assert.equal(proposal.action, 'increase');
+  const verify = (decision, patch) => f.adapter.revalidateDecision(decision, {
+    account: account(patch), atDispatch: true, accountAsOfMs: stamp,
+  });
+  assert.equal(verify(proposal, {}), true);
+  assert.equal(verify(proposal, { markPrice: '9.8' }), false);
+  assert.equal(verify(proposal, { markPrice: '10.1' }), false);
+  assert.equal(verify(proposal, { ownerAgentId: 'other', markPrice: '9.8' }), true);
+  const manual = await f.adapter.decide({ ...args, manualScopes: [other] });
+  assert.equal(verify(manual, { markPrice: '9.8' }), true);
+});

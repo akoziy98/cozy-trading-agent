@@ -16,7 +16,7 @@ const orderLinkIdPattern = /^[A-Za-z0-9_-]{1,36}$/;
 const referencePattern = /^[A-Za-z0-9_.:-]{1,240}$/;
 const decimal = /^\d{1,40}(?:\.\d{1,40})?$/;
 const recordKeys = ['kind', 'ref', 'symbol', 'orderLinkId', 'orderId', 'decisionId', 'operationId', 'body', 'preparedAt', 'priorPosition',
-  'entrySetup', 'entryPriceDeltaPct', 'revision', 'entryNotionalUsdt', 'strategyTracked'];
+  'entrySetup', 'entryPriceDeltaPct', 'revision', 'entryNotionalUsdt', 'strategyTracked', 'scaleInTradeId'];
 const eventFields = ['decisionId', 'symbol', 'orderId', 'orderLinkId', 'status', 'filledQuantity', 'revision'];
 const eventStatuses = ['accepted', 'partial', 'filled', 'cancelled', 'rejected'];
 const receiptKeys = ['status', 'orderId', 'filledQuantity', 'averageFillPrice', 'updatedAt', 'accepted', 'external',
@@ -145,6 +145,11 @@ function normalizeRecord(input) {
   if (strategyTracked !== undefined) {
     if (kind !== 'cancel' || strategyTracked !== true) throw invalid();
     normalized.strategyTracked = true;
+  }
+  if (input.scaleInTradeId !== undefined) {
+    if (kind !== 'create' || !normalized.preparedAt || !decisionId || !revision ||
+        !matches(input.scaleInTradeId, /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/)) throw invalid();
+    normalized.scaleInTradeId = input.scaleInTradeId;
   }
   return normalized;
 }

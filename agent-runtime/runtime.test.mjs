@@ -1208,7 +1208,7 @@ test('confirmed entry amplitude reaches the broker only for a new position slot'
     { name: 'other hedge slot', delta: 1e6, occupied: 'opposite', sends: true },
     { name: 'already occupied at preparation', delta: 0.25, occupied: 'prepared' },
     { name: 'occupied before dispatch', delta: 0.25, occupied: 'dispatch' },
-    { name: 'legacy entry can add to a position', occupied: 'dispatch', sends: true },
+    { name: 'ordinary open cannot bypass the increase policy', occupied: 'dispatch' },
     { name: 'zero amplitude', delta: 0, invalid: true },
     { name: 'above maximum', delta: 1e6 + 1, invalid: true },
     { name: 'non-finite amplitude', delta: Infinity, invalid: true },
@@ -1722,7 +1722,7 @@ for (const action of ['open', 'reduce', 'close']) {
   test(`revocation during broker preparation blocks an automated ${action}`, async (t) => {
     const { start } = await fixture(t);
     const { broker, account, calls } = brokerFixture();
-    account.positions = [{ symbol: 'BTCUSDT', positionIdx: 0, ownerAgentId: agentId, size: '0.1', notionalUsdt: 10 }];
+    account.positions = action === 'open' ? [] : [{ symbol: 'BTCUSDT', positionIdx: 0, ownerAgentId: agentId, size: '0.1', notionalUsdt: 10 }];
     const prepared = deferred();
     const resume = deferred();
     const { runtime, wire } = await start(agentId, { decide: async () => ({ ...openDecision, action }), broker });
@@ -2293,4 +2293,80 @@ test('prepared F7 receives all pages of each named scope and avoids partial fall
   await runtime.cycle();
   assert.deepEqual(snapshots.at(-1), { entriesAllowed: false, lengths: undefined });
   assert.deepEqual(calls, []);
+});
+
+test('increases keep their slot but revalidate position, budget, signals and authority up to dispatch', async (t) => {
+  for (const change of ['none', 'missing', 'changedSize', 'changedTime', 'wrongRevision', 'paused', 'wrongSide', 'cooldown',
+    'exhausted', 'oversize', 'budget', 'noAmount', 'working', 'manual', 'risk', 'wrongSlot', 'unconfirmed']) {
+    await t.test(change, async (t) => {
+      const { start } = await fixture(t);
+      const { broker, account, calls } = brokerFixture();
+      const long = { symbol: 'BTCUSDT', positionIdx: 1, side: 'Buy', ownerAgentId: agentId, size: '2', entryPrice: '10',
+        markPrice: '10', notionalUsdt: '20', unrealizedPnlUsdt: '0', openedAtMs: baseTime - 3000,
+        scaleIn: { revision: 1, adds: 1, firstEntryPrice: '10', lastFillAtMs: baseTime - 2000 } };
+      account.positions = [long];
+      const fresh = structuredClone(account);
+      const current = fresh.positions[0];
+      if (change === 'changedTime') current.openedAtMs++;
+      if (change === 'changedSize') current.size = '1';
+      if (change === 'missing') delete current.scaleIn;
+      if (change === 'wrongRevision') current.scaleIn.revision = 2;
+      if (change === 'cooldown') current.scaleIn.lastFillAtMs = baseTime - 999;
+      if (change === 'exhausted') current.scaleIn.adds = 2;
+      if (change === 'wrongSide') current.side = 'Sell';
+      if (change === 'budget') current.notionalUsdt = '54.000000000000000001';
+      if (change === 'risk') current.unrealizedPnlUsdt = '-2';
+      if (change === 'working') fresh.orders.push({ ...restingEntry, positionIdx: 1 });
+      let confirmed = false, permissions;
+      broker.submit = async ({ intent, authorize, refreshEntry }) => {
+        confirmed = await refreshEntry();
+        authorize(fresh, change === 'noAmount' ? undefined : { entryNotionalUsdt: change === 'oversize' ? '6.001' : '6' });
+        calls.push(intent);
+      };
+      const { runtime, wire } = await start(agentId, {
+        enforceRisk: true, liveDecisions: true, fullScreener: true, accountRuleExits: true, broker,
+        revalidateDecision: (_, options) => !options.atDispatch || Boolean(options.account === fresh && confirmed),
+        refreshF7Entry: async () => change !== 'unconfirmed',
+        async decide({ entriesAllowed, openingsAllowed, exposure }) {
+          permissions = { entriesAllowed, openingsAllowed, exposure };
+          return { action: 'increase', symbol: long.symbol, positionIdx: change === 'wrongSlot' ? 2 : 1,
+            direction: 'long', screener: 'Скринер', requiredMetrics: ['delta_mp'] };
+        },
+      });
+      enableRisk(wire);
+      Object.assign(wire.context.config.limits, { maxPositions: 1, scaleIn: { maxAdds: 2, notionalUsdt: 6, cooldownSeconds: 1 } });
+      if (change === 'paused') wire.enabled = false;
+      if (change === 'manual') wire.manualScopes = [{ symbol: long.symbol, positionIdx: 1 }];
+      wire.selectContext = () => ({ ...wire.context, market: { ...wire.context.market,
+        schemaVersion: 1, snapshotId: 'generation', page: { offset: 0, limit: 100, total: 1, nextOffset: null } } });
+      await sync(runtime);
+      await runtime.superviseRisk();
+      await runtime.cycle();
+      if (change === 'none') {
+        assert.deepEqual(permissions, { entriesAllowed: true, openingsAllowed: false,
+          exposure: { reservedNotionalUsdt: '0', remainingNotionalUsdt: '40' } });
+        assert.deepEqual(calls, [{ action: 'increase', symbol: long.symbol, positionIdx: 1, side: 'Buy', notionalUsdt: 6 }]);
+        assert.equal(wire.events[0].status, 'increase');
+      } else {
+        assert.deepEqual(calls, []);
+        assert.equal(wire.events.at(-1)?.kind, 'block');
+      }
+    });
+  }
+});
+
+test('risk supervision cancels a resting increase whose position was manually closed even while entries are enabled', async (t) => {
+  const { start } = await fixture(t);
+  const { broker, account, calls } = brokerFixture();
+  account.orders = [{ ...restingEntry, withdrawIncrease: true }];
+  broker.cancelOrder = async ({ order, authorize }) => {
+    authorize();
+    calls.push(order.orderId);
+    return { status: 'cancelled' };
+  };
+  const { runtime, wire } = await start(agentId, { broker, enforceRisk: true, decide: () => ({ action: 'wait' }) });
+  enableRisk(wire);
+  await sync(runtime);
+  await runtime.superviseRisk();
+  assert.deepEqual(calls, [restingEntry.orderId]);
 });

@@ -426,3 +426,14 @@ test('rejects unusable book rows and timestamps without falling back to response
     await assert.rejects(v5.getBestQuote('BTCUSDT'), BybitRequestError);
   }
 });
+
+test('only identical executions may overlap two pages of a history read', async () => {
+  const fill = { ...order, execId: 'overlap', execType: 'Trade', execQty: '0.002', execTime: String(time) };
+  const query = { symbol: order.symbol, startTime: time - 100, endTime: time };
+  for (const qty of [fill.execQty, '0.003']) {
+    const client = build(async (url) => new URL(url).searchParams.has('cursor')
+      ? page([{ ...fill, execQty: qty }]) : page([fill], 'next'));
+    if (qty === fill.execQty) assert.deepEqual(await client.getExecutions(query), [fill]);
+    else await assert.rejects(client.getExecutions(query), BybitRequestError);
+  }
+});

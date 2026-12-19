@@ -227,3 +227,61 @@ test('an intrabar F7 change, missing final read or expired market evidence block
   f.advance(1_001);
   assert.equal(f.adapter.revalidateDecision(proposal, { atDispatch: true }), false);
 });
+
+const scaleTarget = { ...target, config: { ...config, limits: { maxPositions: 20, maxTotalNotionalUsdt: 300,
+  entryNotionalUsdt: 10, scaleIn: { maxAdds: 1, cooldownSeconds: 30, notionalUsdt: 6 } } } };
+const scalePosition = { ...owned, symbol: open.symbol, entryPrice: '10', markPrice: '9.99', entryPriceDeltaPct: -2,
+  openedAtMs: nowMs - 120_000, scaleIn: { adds: 0, lastFillAtMs: nowMs - 120_000, firstEntryPrice: '10', revision: 1 } };
+const scaleAccount = { ready: true, environment: 'mainnet', positions: [scalePosition], orders: [] };
+
+test('F7 scans only eligible additions at capacity and strict receipts must reconfirm the same side', async (t) => {
+  const options = { active: scaleTarget, rows: [marketRow(open.symbol, -3), marketRow('FREEUSDT', -10)],
+    account: scaleAccount, answer: { ...open, action: 'increase' } };
+  const full = { openingsAllowed: false };
+  const f = fixture(t, options);
+  const proposal = await f.decide(full);
+  assert.equal(proposal.action, 'increase');
+  assert.deepEqual(f.calls[0], { scan: true, symbols: [open.symbol] });
+  assert.equal(f.adapter.revalidateDecision(proposal, { atDispatch: true }), false);
+  assert.equal(await f.adapter.refreshF7Entry(proposal), true);
+  assert.equal(f.adapter.revalidateDecision(proposal, { atDispatch: true, account: scaleAccount, accountAsOfMs: nowMs }), true);
+  for (const phase of ['scan', 'strict', 'final']) {
+    const changed = fixture(t, { ...options, amend(scope, scan, options) {
+      if ((scan ? 'scan' : options.retainSnapshots ? 'final' : 'strict') === phase) scope.rows[0].indicators.fast.value = -1;
+    } });
+    const result = await changed.decide(full);
+    if (phase === 'final') {
+      assert.equal(result.action, 'increase');
+      assert.equal(await changed.adapter.refreshF7Entry(result), false);
+    } else assert.equal(result.action, 'wait');
+  }
+  const disabled = fixture(t, { ...options, active: target });
+  assert.equal((await disabled.decide(full)).action, 'wait');
+  assert.equal(disabled.calls.some(({ scan }) => scan), false);
+});
+
+test('twenty owned positions cannot crowd out a fresh F7 candidate or a stronger eligible increase', async (t) => {
+  const positions = Array.from({ length: 20 }, (_, i) => ({ ...scalePosition, symbol: 'P' + i + 'USDT' }));
+  const rows = [...positions.map(({ symbol }, i) => marketRow(symbol, -3 - i / 10)), marketRow(open.symbol, -2)];
+  const options = { rows, account: { ...scaleAccount, positions }, active: scaleTarget };
+  const f = fixture(t, options);
+  assert.equal((await f.decide()).action, 'open');
+  assert.equal(f.inputs[0].positions.length, 20);
+  assert(f.inputs[0].screeners[0].rows.some(({ symbol }) => symbol === open.symbol));
+  const top = fixture(t, { ...options, answer: { ...open, symbol: 'P19USDT', action: 'increase' } });
+  assert.equal((await top.decide({ openingsAllowed: false })).action, 'increase');
+  assert.equal(top.inputs[0].screeners[0].rows[0].symbol, 'P19USDT');
+});
+
+test('unavailable add steps take no space from the twelve signals or their strict Pine readings', async (t) => {
+  const positions = Array.from({ length: 20 }, (_, i) => ({ ...scalePosition, symbol: 'P' + i + 'USDT',
+    scaleIn: { ...scalePosition.scaleIn, adds: 1 } }));
+  const free = Array.from({ length: 12 }, (_, i) => marketRow('F' + i + 'USDT', -3 - i / 10));
+  const rows = [...positions.map(({ symbol }) => marketRow(symbol)), ...free];
+  const f = fixture(t, { rows, account: { ...scaleAccount, positions }, active: scaleTarget,
+    answer: { ...open, symbol: 'F0USDT' } });
+  assert.equal((await f.decide()).action, 'open');
+  assert.equal(f.inputs[0].positions.length, 20);
+  assert.deepEqual(f.inputs[0].screeners[0].rows.map(({ symbol }) => symbol), free.map(({ symbol }) => symbol).reverse());
+  for (const { symbols } of f.calls) assert.equal(symbols.length, 12);
+});

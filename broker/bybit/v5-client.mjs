@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import { createHmac, createSecretKey } from 'node:crypto';
 
 const origins = new Map([
@@ -231,7 +232,7 @@ export function createBybitV5({ environment, apiKey, apiSecret, origin = origins
   async function collect(path, query, limit, identity, exactSymbol) {
     const signal = AbortSignal.timeout(timeoutMs);
     const pages = new Set();
-    const identities = new Set();
+    const identities = new Map();
     const rows = [];
     let cursor = '';
     for (let page = 0; page < maxPages; page++) {
@@ -246,6 +247,7 @@ export function createBybitV5({ environment, apiKey, apiSecret, origin = origins
         if (exactSymbol !== undefined && row.symbol !== exactSymbol) throw invalidResponse('foreignSymbol');
         const key = identity(row);
         if (identities.has(key)) {
+          if (path === '/v5/execution/list' && isDeepStrictEqual(identities.get(key), row)) continue;
           // On an exact one-way read Bybit can append a synthetic empty slot after
           // the real record. Do not mistake the terminal placeholder for a close.
           if (path === '/v5/position/list' && exactSymbol !== undefined && page === 1 &&
@@ -253,7 +255,7 @@ export function createBybitV5({ environment, apiKey, apiSecret, origin = origins
               exactPositionCursor(cursor, exactSymbol) && exactOneWayRecord(rows[0]) && terminalEmptyPosition(row)) return rows;
           throw invalidResponse('duplicateRow');
         }
-        identities.add(key);
+        identities.set(key, row);
         rows.push(row);
       }
       cursor = result.nextPageCursor;

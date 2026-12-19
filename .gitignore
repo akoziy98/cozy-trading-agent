@@ -34,3 +34,7 @@ trade-review.json
 *.key
 *.p12
 *.pfx
+
+**/scale-in/state.sqlite*
+**/scale-in/status.json
+**/scale-in/.*.tmp
