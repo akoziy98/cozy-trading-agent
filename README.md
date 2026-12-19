@@ -55,6 +55,7 @@ Invoke the skill as `$cozy-trading-agent`. For another compatible client, use it
 | Read Pine values with the browser closed | The pilot engine build and indicators selected in the strategy | [Local Pine](pine-local/README.md) |
 | Read positions, open orders, and PnL through MCP | An optional read-only Bybit key for an MCP account snapshot | [Account access](references/trading.md#connect-read-only-account-access) |
 | Connect the trading runtime | The same Cozy token, a saved Bybit connection, owner approval, and published risk limits | [Trading runtime](references/trading.md) |
+| Allow an agent to add to its own position | A compatible runtime and explicit limits in the active revision | [Scale into positions](references/trading.md#scale-into-positions) |
 
 Start in observation mode and check the active revision and the journal. To evaluate the decision module against a live screener, use [shadow mode](agent-runtime/decisions/README.md), which leaves Cozy and exchange orders untouched. In trading mode, `run.mjs` can submit real orders after confirming approval and risk limits. Use `--check-connection` to check the connection on its own.
 

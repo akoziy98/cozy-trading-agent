@@ -61,3 +61,17 @@ test('requires a verified opening time and rejects inconsistent side or non-fini
   }
   assert.equal(countertrendExit(position, openedAtMs, undefined), undefined);
 });
+
+test('after an increase the adverse threshold stays anchored to the first fill, recovery uses the average', () => {
+  for (const [position, entryPrice, stop, recovery] of [
+    [long, '99', '98', '100.386'],
+    [short, '101', '102', '99.586'],
+  ]) {
+    const scaled = { ...position, entryPrice, scaleIn: { firstEntryPrice: '100', adds: 1 } };
+    assert.equal(evaluate({ ...scaled, markPrice: stop }, hour - 1), undefined);
+    const exit = evaluate({ ...scaled, markPrice: stop }, hour);
+    assert.equal(exit?.kind, 'adverseMove');
+    assert.equal(exit.movePct, -2);
+    assert.equal(evaluate({ ...scaled, markPrice: recovery })?.kind, 'recovery');
+  }
+});

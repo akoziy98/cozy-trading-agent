@@ -1,3 +1,4 @@
+import { readScaleIn } from '../../agent-runtime/scale-in.mjs';
 import { readLimitOrder } from '../../agent-runtime/limit-order.mjs';
 
 const QUOTE = 10n ** 18n;
@@ -7,7 +8,7 @@ const LINK_ID = /^[A-Za-z0-9_-]{1,36}$/;
 const SIDES = ['Buy', 'Sell'];
 const errors = Object.freeze({
   invalid: 'Invalid Bybit order input.',
-  action: 'Only opens, full closes, and explicit limit reductions are supported.',
+  action: 'Only opens, increases, full closes, and explicit limit reductions are supported.',
   mode: 'Order scope does not match the confirmed Bybit position mode.',
   market: 'A tradable linear USDT perpetual and its matching quote are required.',
   decimal: 'An order input has an invalid decimal value.',
@@ -187,7 +188,7 @@ function planProfitLimit({ terms, position, market, side, slipPrice, ticker, tak
 export function planOrderWithRisk(input) {
   if (!input || typeof input !== 'object') reject('invalid');
   const { intent, config, account, instrument, ticker, positionMode, slippageBps, orderLinkId, agentId, takerFeeRate } = input;
-  if (!['open', 'close', 'reduce'].includes(intent?.action)) reject('action');
+  if (!['open', 'increase', 'close', 'reduce'].includes(intent?.action)) reject('action');
   const { action, symbol, positionIdx } = intent;
   const limitOrder = readLimitOrder(intent.limitOrder);
   if (intent.limitOrder !== undefined && (!limitOrder || intent.profitExit !== undefined)) reject('limitOrder');
@@ -199,7 +200,8 @@ export function planOrderWithRisk(input) {
   const indices = positionModeIndices(positionMode);
   if (!indices.includes(positionIdx)) reject('mode');
   const { positions, entryOrders, hasExitOrder } = readAccountScope(account, config, intent, indices);
-  const closing = action !== 'open';
+  const increasing = action === 'increase';
+  const closing = !increasing && action !== 'open';
   const timeInForce = limitOrder?.timeInForce ?? 'IOC';
   let side;
   let qty = limitOrder?.quantity === undefined ? undefined : decimal(limitOrder.quantity);
@@ -217,10 +219,10 @@ export function planOrderWithRisk(input) {
   } else {
     side = intent.side;
     if (!matchesPositionSide(positionIdx, side) || intent.reduceOnly === true || intent.profitExit !== undefined) reject('mode');
-    if (limitOrder && (positions.length > 0 || entryOrders.length > 0 || hasExitOrder)) reject('direction');
-    if (positions.length > 1 || [...positions, ...entryOrders].some((row) => row.ownerAgentId !== agentId || row.side !== side)) {
+    if (positions.length !== (increasing ? 1 : 0) || entryOrders.length || ((increasing || limitOrder) && hasExitOrder))
       reject('direction');
-    }
+    if (increasing && (positions[0].ownerAgentId !== agentId || positions[0].side !== side ||
+        qty !== undefined || !readScaleIn(config))) reject('direction');
   }
 
   const market = readMarket(instrument, ticker, symbol);
@@ -250,9 +252,10 @@ export function planOrderWithRisk(input) {
   const sizingPrice = side === 'Sell' && timeInForce !== 'PostOnly' ? max(askCap, price * BPS) : price * BPS;
   if (qty === undefined) {
     const budget = decimal(intent.notionalUsdt);
-    if (budget > decimal(config.limits?.entryNotionalUsdt)) reject('notional', 'entryLimit');
+    if (budget > decimal(increasing ? config.limits.scaleIn.notionalUsdt : config.limits?.entryNotionalUsdt)) reject('notional', 'entryLimit');
     const targetSteps = budget * QUOTE * BPS / (sizingPrice * step);
     const minimumSteps = max(ceilDiv(minQty, step), ceilDiv(minNotional * QUOTE, minimumQuotePrice * step));
+    if (increasing && targetSteps < minimumSteps) reject('notional', 'exchangeMinimum');
     qty = max(targetSteps, minimumSteps) * step;
   }
   if (qty < minQty || qty > maxQty || qty % step !== 0n) reject('quantity');

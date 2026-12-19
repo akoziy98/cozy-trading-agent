@@ -408,3 +408,27 @@ test('blocks explicit duplicates in the position slot while preserving a protect
   delete f.intent.limitOrder;
   assert.equal(planOrder(f).timeInForce, 'IOC');
 });
+
+test('only an explicit increase sizes into a matching position, without rounding past the add budget', () => {
+  const f = fixture();
+  f.account.positions = [position(0, 'Buy')];
+  assert.throws(() => planOrder(f), OrderPolicyError);
+  f.intent.action = 'increase';
+  f.intent.notionalUsdt = 6;
+  assert.throws(() => planOrder(f), OrderPolicyError);
+  f.config.limits.scaleIn = { maxAdds: 3, notionalUsdt: 6, cooldownSeconds: 1800 };
+  assert.deepEqual(orderPolicy.planOrderWithRisk(f), { body: { category: 'linear', symbol, positionIdx: 0,
+    side: 'Buy', orderType: 'Limit', timeInForce: 'IOC', price: '100.55', qty: '0.05', reduceOnly: false,
+    orderLinkId: f.orderLinkId }, entryNotionalUsdt: '5.0275' });
+  f.intent.limitOrder = { price: '100', timeInForce: 'PostOnly' };
+  assert.equal(planOrder(f).qty, '0.06');
+  for (const change of [
+    (x) => { x.account.positions = []; }, (x) => { x.account.positions[0].side = 'Sell'; },
+    (x) => { x.intent.limitOrder.quantity = '0.05'; }, (x) => { x.instrument.lotSizeFilter.minOrderQty = '0.1'; },
+    (x) => { x.intent.notionalUsdt = 7; }, (x) => { x.account.orders = [{ ...position(0, 'Buy'), open: true, reduceOnly: false, intent: 'entry' }]; },
+  ]) {
+    const changed = structuredClone(f);
+    change(changed);
+    assert.throws(() => planOrder(changed), OrderPolicyError);
+  }
+});

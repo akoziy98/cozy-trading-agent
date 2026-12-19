@@ -1,5 +1,6 @@
 import { hasFreshMarketSnapshot, metricFreshnessExplanation, metricLabel, metricSourceName, readMetricFreshness, SOURCE_AGE_MS } from './market-freshness.mjs';
 import { limitDecimalPattern, readLimitOrder, restingTimeInForce } from '../limit-order.mjs';
+import { readScaleIn } from '../scale-in.mjs';
 
 const SYMBOL = /^[A-Z0-9]{1,32}USDT$/;
 const METRIC = /^[A-Za-z][A-Za-z0-9_]{0,63}$/;
@@ -10,6 +11,7 @@ const DEFAULT_UNITS = { market_din: 'count', dev_din: 'ratio', delta_mp: 'percen
 const directions = ['long', 'short'];
 const setups = ['continuation', 'reversal'];
 const actions = ['wait', 'hold', 'open', 'close'];
+export const isEntryAction = (action) => action === 'open' || action === 'increase';
 const keys = ['action', 'symbol', 'screener', 'direction', 'setup', 'requiredMetrics', 'reason'];
 const liveActions = [...actions, 'reduce', 'cancel'];
 const liveKeys = [...keys, 'limitOrder', 'orderId'];
@@ -109,6 +111,12 @@ export const restingDecisionOutputSchema = {
     }),
   },
 };
+
+export function liveDecisionSchema(resting, scaleIn) {
+  const schema = resting ? restingDecisionOutputSchema : decisionOutputSchema;
+  if (!scaleIn) return schema;
+  return { ...schema, properties: { ...schema.properties, action: enumType([...schema.properties.action.enum, 'increase']) } };
+}
 
 function projectConfig(config, dynamics) {
   const text = Object.fromEntries(['name', 'strategy', 'entryCriteria', 'exitCriteria'].flatMap((key) => {
@@ -220,15 +228,15 @@ function projectRow(market, row, nowMs) {
 }
 
 // Apply exactly the market and freshness checks used for entry, before requesting a Pine scan.
-export function selectCountertrendRows(context, nowMs, minEntryDeviationPct, occupied) {
+export function selectCountertrendRows(context, nowMs, minEntryDeviationPct, eligible) {
   return scopes(context).map(({ name, market, selection }) => {
     const rows = [];
     for (const raw of market.rows ?? []) {
-      if (occupied.has(raw?.symbol)) continue;
       const sample = projectRow(market, raw, nowMs);
       const delta = sample?.metrics.price_delta_per;
       if (Number.isFinite(sample?.metrics.current_price) && Number.isFinite(delta) &&
-          Math.abs(delta) >= minEntryDeviationPct && Math.abs(delta) <= 1_000_000 && selected(selection, sample)) {
+          Math.abs(delta) >= minEntryDeviationPct && Math.abs(delta) <= 1_000_000 && selected(selection, sample) &&
+          eligible(sample.symbol, delta < 0 ? 'Buy' : 'Sell', sample.metrics.current_price)) {
         rows.push({ symbol: sample.symbol, delta });
       }
     }
@@ -298,6 +306,7 @@ export function createDecisionCore({ lookbackSamples = 6, maxCandidates = 12 } =
     evidence.positions = projectPositions(account, agentId, config, nowMs);
     const ownedSymbols = new Set(evidence.positions.map(({ symbol }) => symbol));
     const windows = [];
+    const separatePositions = countertrendCandidates && readScaleIn(config);
     for (const { name, selection, market } of scopes(context)) {
       const coverage = { examined: 0, selected: 0, total: null, unassessed: 0, complete: false };
       const rows = [];
@@ -314,7 +323,7 @@ export function createDecisionCore({ lookbackSamples = 6, maxCandidates = 12 } =
         const key = scopeKey(name, sample.symbol);
         const covered = selected(selection, sample) && Number.isFinite(sample.metrics.current_price) && (!dynamics || dynamicPresent(sample)) &&
           (!countertrendCandidates || (countertrendCandidates.has(key) && Number.isFinite(sample.metrics.price_delta_per)));
-        if (!covered && !ownedSymbols.has(sample.symbol)) continue;
+        if (!covered && (separatePositions || !ownedSymbols.has(sample.symbol))) continue;
         const points = (history.get(key) ?? []).filter(({ time }) => nowMs - time <= Math.max(30_000, 3 * evidence.intervalMs * lookbackSamples));
         const sampledAt = frameTime(sample, dynamics);
         const scored = { ...sample, time: sampledAt };
@@ -345,13 +354,23 @@ export function createDecisionCore({ lookbackSamples = 6, maxCandidates = 12 } =
       window.rows.push({ symbol: entry.sample.symbol, ...historyRow(entry.sample), history: entry.history.map(historyRow) });
       return true;
     };
-    for (const window of windows) for (const entry of window.available) if (ownedSymbols.has(entry.sample.symbol)) choose(window, entry);
     if (countertrendCandidates) {
       const ranked = windows.flatMap((window) => window.available.filter(({ covered }) => covered)
         .map((entry) => ({ window, entry, symbol: entry.sample.symbol, magnitude: Math.abs(entry.sample.metrics.price_delta_per) })));
       ranked.sort((a, b) => b.magnitude - a.magnitude || a.symbol.localeCompare(b.symbol));
-      for (const { window, entry } of ranked) if (!choose(window, entry)) break;
+      // F7 exits use every account position separately. With scale-ins enabled the
+      // row budget belongs to matched signals, with at least one place for a fresh opening.
+      if (!separatePositions) {
+        for (const window of windows) for (const entry of window.available) {
+          if (ownedSymbols.has(entry.sample.symbol) && (!ranked.length || chosen.size < maxCandidates - 1)) choose(window, entry);
+        }
+      }
+      const shortlist = ranked.slice(0, maxCandidates - chosen.size);
+      const opening = ranked.find(({ symbol }) => !ownedSymbols.has(symbol));
+      if (opening && !shortlist.includes(opening)) shortlist[shortlist.length - 1] = opening;
+      for (const { window, entry } of shortlist) if (!choose(window, entry)) break;
     } else {
+      for (const window of windows) for (const entry of window.available) if (ownedSymbols.has(entry.sample.symbol)) choose(window, entry);
       for (let i = 0; i < MAX_PAGESIZE && chosen.size < maxCandidates; i++) {
         for (const window of windows) if (window.available[i]) choose(window, window.available[i]);
       }
@@ -387,7 +406,7 @@ export function validateDecision(raw, evidence) {
   const restingEnabled = Array.isArray(evidence?.workingOrders);
   if (!objectValue(raw) || Object.keys(raw).some((key) => !(restingEnabled ? liveKeys : keys).includes(key)) ||
       keys.some((key) => !Object.hasOwn(raw, key)) ||
-      !(restingEnabled ? liveActions : actions).includes(raw.action) || !hasText(raw.reason, MAX_REASON)) return undefined;
+      (!(restingEnabled ? liveActions : actions).includes(raw.action) && raw.action !== 'increase') || !hasText(raw.reason, MAX_REASON)) return undefined;
   const { orderId, limitOrder, ...decision } = raw;
   if (raw.action === 'cancel') {
     const order = evidence.workingOrders.find((row) => row.orderId === orderId && row.symbol === raw.symbol);
@@ -398,10 +417,10 @@ export function validateDecision(raw, evidence) {
   if (orderId != null) return undefined;
   let terms;
   if (limitOrder != null) {
-    if (!['open', 'reduce', 'close'].includes(raw.action)) return undefined;
+    if (!isEntryAction(raw.action) && !['reduce', 'close'].includes(raw.action)) return undefined;
     const { quantity, ...requiredTerms } = limitOrder;
     terms = readLimitOrder(quantity === null ? requiredTerms : limitOrder);
-    if (!terms) return undefined;
+    if (!terms || (raw.action === 'increase' && terms.quantity !== undefined)) return undefined;
   }
   if (raw.action === 'reduce' && terms?.quantity === undefined) return undefined;
   if (raw.action === 'wait') {
@@ -413,11 +432,12 @@ export function validateDecision(raw, evidence) {
       !raw.requiredMetrics.length || !(evidence?.samples instanceof Map)) return undefined;
   const confirmed = evidence.samples.get(scopeKey(raw.screener, raw.symbol));
   if (!confirmed || !raw.requiredMetrics.every((metric) => Object.hasOwn(confirmed.sample.metrics, metric))) return undefined;
-  if (raw.action === 'open') {
+  if (isEntryAction(raw.action)) {
+    const matches = evidence.positions.filter(({ symbol, direction }) => symbol === raw.symbol && direction === raw.direction);
+    if (raw.action === 'increase' ? matches.length !== 1 || !matches[0].scaleIn : matches.length > 0) return undefined;
     if (!confirmed.covered || !directions.includes(raw.direction) || (raw.setup !== null && !setups.includes(raw.setup)) ||
         (raw.setup === 'reversal' && evidence.allowReversal !== true) ||
-        !raw.requiredMetrics.includes('current_price') || evidence.positions.some(({ symbol, direction }) =>
-          symbol === raw.symbol && direction === raw.direction) || (evidence.dynamics &&
+        !raw.requiredMetrics.includes('current_price') || (evidence.dynamics &&
           (!DYNAMICS.every((metric) => raw.requiredMetrics.includes(metric)) ||
             !dynamicsProof(raw, confirmed.sample, confirmed.history, evidence.intervalMs)))) return undefined;
   } else if (raw.action === 'close' || raw.action === 'reduce') {
@@ -431,17 +451,17 @@ export function validateDecision(raw, evidence) {
 }
 
 export function readEntryPriceDeviation(decision, evidence) {
-  if (decision.action !== 'open') return undefined;
+  if (!isEntryAction(decision.action)) return undefined;
   return evidence.samples.get(scopeKey(decision.screener, decision.symbol))?.sample.metrics.price_delta_per;
 }
 
 const decisionMetrics = (intent, entry) => new Set([...intent.requiredMetrics,
-  ...(intent.action === 'open' ? entry.selection.filters.map(({ metric }) => metric) : [])]);
+  ...(isEntryAction(intent.action) ? entry.selection.filters.map(({ metric }) => metric) : [])]);
 
 /** Review the evidence the model actually saw, not the age after journaling or waiting for the broker. */
 export function recheckDecisionFreshness(decision, { initialEvidence, decisionAtMs, onRejection } = {}) {
   const intent = validateDecision(decision, initialEvidence);
-  if (!['open', 'reduce', 'close'].includes(intent?.action)) return rejectEntryRecheck(onRejection, 'unverified');
+  if (!isEntryAction(intent?.action) && !['reduce', 'close'].includes(intent?.action)) return rejectEntryRecheck(onRejection, 'unverified');
   if (!Number.isSafeInteger(decisionAtMs) || decisionAtMs < initialEvidence.nowMs) return rejectEntryRecheck(onRejection, 'invalidTime');
   const entry = initialEvidence.samples.get(scopeKey(intent.screener, intent.symbol));
   for (const metric of decisionMetrics(intent, entry)) {
@@ -459,7 +479,7 @@ export function recheckDecisionFreshness(decision, { initialEvidence, decisionAt
 /** Validate an exact post-model row at capture, without relaxing the configured filter. */
 export function recheckEntry(decision, { initialEvidence, market, row, selection, nowMs, decisionAtMs = nowMs, onRejection } = {}) {
   const intent = validateDecision(decision, initialEvidence);
-  if (intent?.action !== 'open') return rejectEntryRecheck(onRejection, 'unverified');
+  if (!isEntryAction(intent?.action)) return rejectEntryRecheck(onRejection, 'unverified');
   if (row?.symbol !== intent.symbol || !Array.isArray(market?.rows)) return rejectEntryRecheck(onRejection, 'missingRow');
   if (!recheckDecisionFreshness(intent, { initialEvidence, decisionAtMs, onRejection })) return false;
   if (!Number.isSafeInteger(nowMs) || nowMs < decisionAtMs) return rejectEntryRecheck(onRejection, 'invalidTime');

@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
@@ -1475,4 +1475,307 @@ test('closing the broker before dispatch fences an in-flight preparation', async
   resume();
   await Promise.all([submitted, closed]);
   assert.equal(h.events.includes('unexpected'), false);
+});
+
+const addConfig = { ...config, limits: { ...config.limits, scaleIn: { maxAdds: 2, notionalUsdt: 6, cooldownSeconds: 30 } } };
+const addIntent = { ...intent, action: 'increase', notionalUsdt: 6 };
+const opened = 1_700_000_000_000;
+
+async function managedTrade(t) {
+  let now = opened, live = flat, order, nextFill, uncertain = false;
+  const fills = [], sent = [];
+  const h = await setup(t, {
+    getPositions: async ({ symbol } = {}) => !symbol && live === flat ? [] : [live],
+    getOpenOrders: async () => order?.orderStatus === 'PartiallyFilled' ? [order] : [],
+    getOrder: async () => uncertain ? undefined : order,
+    getExecutions: async () => fills,
+    placeOrder: async (body, authorize) => {
+      authorize();
+      sent.push(body);
+      const orderId = 'order-' + sent.length;
+      const { quantity = body.qty, status = 'Filled', avgPrice = '10' } = nextFill ?? {};
+      nextFill = undefined;
+      order = { ...orderFrom(body, status, quantity), orderId, updatedTime: String(now), avgPrice,
+        ...(status === 'PartiallyFilled' && { leavesQty: '0.4', leavesValue: '4' }) };
+      if (Number(quantity)) {
+        const size = (Number(live.size) + (body.reduceOnly ? -1 : 1) * Number(quantity)).toFixed(1);
+        live = Number(size) ? { ...position, size, avgPrice: '10', openTime: live.openTime ?? now } : flat;
+        fills.push({ symbol: body.symbol, side: body.side, execType: 'Trade', execId: 'exec-' + sent.length,
+          execQty: quantity, execPrice: avgPrice, execTime: String(now), orderLinkId: body.orderLinkId, orderId });
+      }
+      if (uncertain) throw new Error('dropped response');
+      return { orderId, orderLinkId: body.orderLinkId };
+    },
+  });
+  const start = () => h.make({ now: () => now });
+  let broker = await start();
+  const submit = (id, patch) => h.write(broker, { config: addConfig, revision: 7, decisionId: id, intent: addIntent, ...patch });
+  const snapshot = () => broker.snapshot({ config: addConfig });
+  await submit(decisionId, { intent: { ...intent, entryPriceDeltaPct: -2, entrySetup: 'continuation' } });
+  return { ...h, sent, fills, submit, snapshot, advance(ms) { now += ms; h.setTickerTime(now); },
+    async restart() { await broker.close(); broker = await start(); },
+    setFill(value) { nextFill = value; }, setUnknown(value) { uncertain = value; },
+    patchOrder(value) { Object.assign(order, value); }, patchPosition(value) { Object.assign(live, value); } };
+}
+
+test('managed increases survive an uncertain dispatch and restart without resetting first-entry risk or counting twice', async (t) => {
+  const h = await managedTrade(t);
+  const initial = (await h.snapshot()).positions[0];
+  assert.equal(initial.scaleIn?.adds, 0);
+  assert.equal(initial.scaleIn.firstEntryPrice, '10');
+  await h.submit(secondId);
+  assert.equal(h.sent.length, 1, 'initial cooldown');
+  h.advance(30_000);
+  h.setUnknown(true);
+  await h.submit(secondId);
+  assert.equal(h.sent.length, 2);
+  assert.equal((await h.snapshot()).ready, false);
+  await h.restart();
+  h.setUnknown(false);
+  for (let i = 0; i < 2; i++) {
+    const current = (await h.snapshot()).positions[0];
+    assert.equal(current.scaleIn?.adds, 1);
+    assert.equal(current.scaleIn.lastFillAtMs, opened + 30_000);
+    assert.equal(current.entryPriceDeltaPct, -2);
+    assert.equal(current.entrySetup, 'continuation');
+    assert.equal(current.openedAtMs, opened);
+    assert.equal(current.scaleIn.firstEntryPrice, '10');
+  }
+  h.advance(30_000);
+  h.fills.push({ ...h.fills[1] }); // An identical execution must not consume another step.
+  await h.submit(secondId);
+  await h.submit(operationId);
+  assert.equal(h.sent.length, 3);
+  assert.equal((await h.snapshot()).positions[0].scaleIn.adds, 2);
+  h.advance(30_000);
+  await h.submit('c0ffee00-1000-4000-8000-000000000005');
+  assert.equal(h.sent.length, 3);
+});
+
+test('one partial maker add consumes one step, survives cancellation and a reduction, then resets on a new trade', async (t) => {
+  const h = await managedTrade(t);
+  h.advance(30_000);
+  h.setFill({ quantity: '0.2', status: 'PartiallyFilled' });
+  await h.submit(secondId, { intent: { ...addIntent, limitOrder: { price: '10', timeInForce: 'PostOnly' } } });
+  assert.equal(h.sent.length, 2);
+  for (let i = 0; i < 2; i++) {
+    const current = await h.snapshot();
+    assert.equal(current.positions[0].scaleIn.adds, 1);
+    assert.equal(current.orders[0].remainingNotionalUsdt, '4');
+    await h.restart();
+  }
+  h.advance(30_000);
+  await h.submit(operationId);
+  assert.equal(h.sent.length, 2);
+  h.patchOrder({ orderStatus: 'Cancelled' });
+  assert.equal((await h.snapshot()).positions[0].scaleIn.adds, 1);
+  await h.submit(operationId, { intent: { ...intent, action: 'reduce', reduceOnly: true,
+    limitOrder: { price: '10', timeInForce: 'GTC', quantity: '0.2' } } });
+  assert.equal(h.sent.length, 3);
+  await h.restart();
+  assert.equal((await h.snapshot()).positions[0].scaleIn.adds, 1);
+  await h.submit('c0ffee00-1000-4000-8000-000000000005', { intent: { ...intent, action: 'close', reduceOnly: true } });
+  assert.equal((await h.snapshot()).positions.length, 0);
+  h.advance(1_000);
+  await h.submit('c0ffee00-1000-4000-8000-000000000006', { intent });
+  const reopened = (await h.snapshot()).positions[0];
+  assert.equal(reopened.scaleIn.adds, 0);
+  assert.equal(reopened.openedAtMs, opened + 61_000);
+});
+
+test('manual changes, missing evidence, inactive settings and a changed revision all prevent a scale-in', async (t) => {
+  for (const kind of ['manual', 'size', 'missing', 'changed', 'disabled', 'expired', 'stop', 'withdrawn', 'foreign', 'unknown']) {
+    await t.test(kind, async (t) => {
+      const h = await managedTrade(t);
+      h.advance(30_000);
+      const patch = {};
+      if (kind === 'manual') h.patchPosition({ openTime: opened + 1 });
+      if (kind === 'size') h.patchPosition({ size: '3.8' });
+      if (kind === 'missing') h.fills.length = 0;
+      if (kind === 'changed') patch.revision = 8;
+      if (kind === 'disabled') patch.config = config;
+      if (kind === 'expired') h.patchPosition({ markPrice: '9.8' });
+      if (kind === 'stop') patch.intent = { ...addIntent, limitOrder: { price: '9.8', timeInForce: 'PostOnly' } };
+      if (kind === 'withdrawn') patch.refreshEntry = async () => false;
+      if (kind === 'foreign') h.fills.push({ ...h.fills[0], execId: 'external', orderId: 'manual' });
+      if (kind === 'unknown') h.client.getExecutions = async () => { throw new Error('offline'); };
+      await h.restart();
+      await h.submit(secondId, patch);
+      assert.equal(h.sent.length, 1);
+    });
+  }
+});
+
+test('lagging positions block entries without retiring the first entry or denying exits', async (t) => {
+  const h = await managedTrade(t);
+  const read = h.client.getPositions;
+  h.advance(30_000);
+  await h.submit(secondId);
+  assert.equal(h.sent.length, 2);
+  h.client.getPositions = async () => [];
+  const lag = await h.snapshot();
+  assert.equal(lag.ready, true);
+  assert.equal(lag.entriesBlocked, true);
+  h.client.getPositions = async () => [{ ...(await read())[0], size: '3.9' }];
+  const outdated = await h.snapshot();
+  assert.equal(outdated.entriesBlocked, true);
+  assert.equal(outdated.positions[0].scaleIn.blocked, true);
+  await h.restart();
+  h.client.getPositions = read;
+  const fresh = await h.snapshot();
+  assert(!fresh.entriesBlocked);
+  assert.equal(fresh.positions[0].entryPriceDeltaPct, -2);
+  assert.equal(fresh.positions[0].scaleIn.adds, 1);
+});
+
+test('the final increase authorization sees mark, PnL and exposure from the exact position read', async (t) => {
+  const h = await managedTrade(t);
+  const read = h.client.getPositions;
+  h.advance(30_000);
+  h.client.getPositions = async (target) => target ? [{ ...(await read())[0], markPrice: '10.5', unrealisedPnl: '3.1',
+    positionValue: '41' }] : read();
+  let final;
+  await h.submit(secondId, { authorize(account) { final = account.positions[0]; } });
+  assert.equal(final?.markPrice, '10.5');
+  assert.equal(final?.unrealizedPnlUsdt, '3.1');
+  assert.equal(final?.notionalUsdt, 41);
+});
+
+test('profit exit cancels a working scale-in and closes the confirmed remainder', async (t) => {
+  const h = await managedTrade(t);
+  h.advance(30_000);
+  h.setFill({ quantity: '0.2', status: 'PartiallyFilled' });
+  await h.submit(secondId, { intent: { ...addIntent, limitOrder: { price: '10', timeInForce: 'PostOnly' } } });
+  h.client.cancelOrder = async ({ orderId }, authorize) => {
+    authorize();
+    h.patchOrder({ orderStatus: 'Cancelled' });
+    return { orderId, orderLinkId: h.sent[1].orderLinkId };
+  };
+  h.client.getBestQuote = async () => ({ symbol: 'BTCUSDT', bid1Price: '10.3', ask1Price: '10.31',
+    bids: [['10.3','20']], asks: [['10.31','20']], serverTime: opened + 30_000 });
+  h.client.getTakerFeeRate = async () => '0.001';
+  await h.submit(operationId, { intent: profitClose });
+  assert.equal(h.sent.length, 3);
+  assert.equal(h.sent[2].reduceOnly, true);
+  assert.equal(h.sent[2].qty, '4.1');
+});
+
+test('a remaining maker increase is marked for withdrawal after manual flattening', async (t) => {
+  const h = await managedTrade(t);
+  h.advance(30_000);
+  h.setFill({ quantity: '0.2', status: 'PartiallyFilled' });
+  await h.submit(secondId, { intent: { ...addIntent, limitOrder: { price: '10', timeInForce: 'PostOnly' } } });
+  assert(!(await h.snapshot()).orders[0].withdrawIncrease);
+  h.client.getPositions = async () => [];
+  const stale = await h.snapshot();
+  assert.equal(stale.ordersReady, true);
+  assert.equal(stale.orders[0].withdrawIncrease, true);
+});
+
+test('a summary export failure or unsafe scale-in store never disables a verified reduce-only close', async (t) => {
+  for (const failure of ['summary', 'database']) {
+    const h = await managedTrade(t);
+    await h.snapshot();
+    const dir = join(h.stateDirectory, 'scale-in');
+    if (failure === 'summary') {
+      await rm(join(dir, 'status.json'));
+      await mkdir(join(dir, 'status.json'));
+    } else await chmod(join(dir, 'state.sqlite'), 0o644);
+    await h.restart();
+    const result = await h.snapshot();
+    assert.equal(result.ready, true);
+    assert.equal(result.positions.length, 1);
+    if (failure === 'database') assert.equal(result.entriesBlocked, true);
+    else assert.equal(result.positions[0].scaleIn.adds, 0);
+    await h.submit(secondId, { config, intent: { ...intent, action: 'close', reduceOnly: true } });
+    assert.equal(h.sent[1].reduceOnly, true);
+  }
+});
+
+test('foreign reductions reconcile exposure without granting another add and a proven manual close releases the slot', async (t) => {
+  const h = await managedTrade(t);
+  await h.snapshot();
+  h.advance(30_000);
+  h.patchPosition({ size: '3.8' });
+  h.fills.push({ ...h.fills[0], side: 'Sell', execId: 'partial-out', orderId: 'manual-1', orderLinkId: '',
+    execQty: '0.1', closedSize: '0.1', execTime: String(opened + 10_000) });
+  const reduced = await h.snapshot();
+  assert(!reduced.entriesBlocked);
+  assert.equal(reduced.positions[0].scaleIn.blocked, true);
+  await h.submit(secondId);
+  assert.equal(h.sent.length, 1);
+  h.client.getPositions = async () => [];
+  h.fills.push({ ...h.fills[1], execId: 'full-out', orderId: 'manual-2', execQty: '3.8', closedSize: '3.8' });
+  await h.restart();
+  assert(!(await h.snapshot()).entriesBlocked);
+});
+
+test('broker rejects execution prices and times contradicting the original order', async (t) => {
+  for (const patch of [{ execTime: String(opened + 1) }, { execPrice: '11' }]) {
+    const h = await managedTrade(t);
+    Object.assign(h.fills[0], patch);
+    h.advance(30_000);
+    await h.submit(secondId);
+    assert.equal(h.sent.length, 1);
+  }
+});
+
+test('an offline partial fill followed by cancellation uses execution time for the cooldown', async (t) => {
+  const h = await managedTrade(t);
+  h.advance(30_000);
+  h.setFill({ quantity: '0.2', status: 'Cancelled' });
+  h.setUnknown(true);
+  await h.submit(secondId);
+  h.advance(60_000);
+  h.patchOrder({ updatedTime: String(opened + 80_000) });
+  h.client.getOrderExecutions = async ({ orderId }) => h.fills.filter((row) => row.orderId === orderId);
+  await h.restart();
+  h.setUnknown(false);
+  assert.equal((await h.snapshot()).positions[0].scaleIn.lastFillAtMs, opened + 30_000);
+  await h.submit(operationId);
+  assert.equal(h.sent.length, 3);
+});
+
+test('a scale-in requires the current average entry to agree with the proven order fills', async (t) => {
+  const h = await managedTrade(t);
+  await h.snapshot();
+  h.patchPosition({ avgPrice: '9.95' });
+  h.advance(30_000);
+  await h.submit(secondId);
+  assert.equal(h.sent.length, 1);
+});
+
+test('a growing partial order counts once and refreshes the cooldown at its final fill', async (t) => {
+  const h = await managedTrade(t);
+  h.advance(30_000);
+  h.setFill({ quantity: '0.2', status: 'PartiallyFilled' });
+  await h.submit(secondId, { intent: { ...addIntent, limitOrder: { price: '10', timeInForce: 'PostOnly' } } });
+  assert.equal((await h.snapshot()).positions[0].scaleIn.adds, 1);
+  h.advance(10_000);
+  h.patchOrder({ orderStatus: 'Filled', cumExecQty: '0.6', updatedTime: String(opened + 40_000) });
+  h.patchPosition({ size: '4.5' });
+  h.fills.push({ ...h.fills[1], execId: 'second-fragment', execQty: '0.4', execTime: String(opened + 40_000) });
+  await h.restart();
+  const after = (await h.snapshot()).positions[0];
+  assert.equal(after.scaleIn.adds, 1);
+  assert.equal(after.scaleIn.lastFillAtMs, opened + 40_000);
+  h.advance(29_999);
+  await h.submit(operationId);
+  assert.equal(h.sent.length, 2);
+  h.advance(1);
+  await h.submit(operationId);
+  assert.equal(h.sent.length, 3);
+});
+
+test('a cancelled unfilled increase neither spends a step nor renews the entry cooldown', async (t) => {
+  const h = await managedTrade(t);
+  h.advance(30_000);
+  h.setFill({ quantity: '0', status: 'Cancelled' });
+  await h.submit(secondId);
+  await h.restart();
+  const after = (await h.snapshot()).positions[0];
+  assert.equal(after.scaleIn.adds, 0);
+  assert.equal(after.scaleIn.lastFillAtMs, opened);
+  await h.submit(operationId);
+  assert.equal(h.sent.length, 3);
 });

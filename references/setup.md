@@ -29,6 +29,9 @@ If the owner shared browser access and asked you to set up the terminal, use the
    The import also selects the custom indicators used by visible Pine columns or imported Pine rules. In **Observe**, Cozy applies ticker and market filters first. The local observer adds Pine values to that selection, applies Pine filters and sort, and reports incomplete coverage when values are missing. The preview shows the ticker and market filters.
 
 4. **Write the strategy.** In **Description**, explain the idea and which screeners to use at each step. Specify separate conditions in **Entry criteria** and **Exit criteria**. State when to wait, what to keep watching, and what ends observation. Give every number the user will adjust a parameter name, value, and description. Fill in the required **Check interval, s**, **Target holding time**, entry notional, total limit, and maximum number of positions.
+
+   [Scale into positions](trading.md#scale-into-positions) is off by default. If requested, specify when an add is allowed and set all three limits in the AI agent widget. For an already approved trading algorithm, review the account environment, agent name and limits before selecting **Confirm scale-ins**. Autosave can apply the change immediately.
+
 5. **Review the draft.** Check the screener names and JSON, criteria, parameters, limits, and mode. The owner can save a new agent before adding a screener. Autosave applies changes the owner makes to a ready, active strategy. Saving through the profile MCP saves the draft. Applying it requires a separate command. Cozy applies a ready draft at first launch.
 6. **Hand off the launch.** For the first test, choose **Observe**. Copy the UUID from **Overview → State** and use the same profile token. Run one cycle and show its entry in the **Journal**. Then offer [continuous observation](observation.md) or explain how to [connect Bybit separately](trading.md).
 

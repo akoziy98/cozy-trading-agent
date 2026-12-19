@@ -1,10 +1,11 @@
 import { createCodexDecisionTransport } from '../codex-session-observer.mjs';
 import { allowsRestingLimits, limitDecimalPattern, readLimitOrder } from '../limit-order.mjs';
 import { attachLocalPine, collectLocalPine, isCurrentPineCandle } from '../local-pine-observation.mjs';
+import { canIncrease, readScaleIn } from '../scale-in.mjs';
 import { uuid } from '../state.mjs';
-import { countertrendExit } from './countertrend-exit.mjs';
+import { canIncreaseCountertrend, countertrendExit, insideCountertrendStop } from './countertrend-exit.mjs';
 import { cozyMarketTools, createCozyMarketTools } from './cozy-market-tools.mjs';
-import { countertrendDecisionInstructions, createDecisionCore, decisionInstructions, decisionOutputSchema, marketDecisionInstructions, readEntryPriceDeviation, recheckDecisionFreshness, rejectEntryRecheck, restingDecisionOutputSchema, validateDecision } from './decision-core.mjs';
+import { countertrendDecisionInstructions, createDecisionCore, decisionInstructions, isEntryAction, liveDecisionSchema, marketDecisionInstructions, readEntryPriceDeviation, recheckDecisionFreshness, rejectEntryRecheck, validateDecision } from './decision-core.mjs';
 import { readF7Signals, retainConfirmedF7, scanF7Candidates } from './f7-candidates.mjs';
 import { compactPreparedDecision, matchesStrategyPreparation, maxPreparedInputBytes, readCountertrendEntry, readCountertrendPolicy, readReversalEntryCriteria } from './strategy-preparation.mjs';
 
@@ -14,6 +15,12 @@ const liveInstructions = [
   'When pine is supplied, use only its ready values for the same screener and symbol. An entry requires complete selected indicator settings and ready values for every selected output for that symbol.',
   'Use each Pine screener’s columns, or pine.columns when the screener shares the strategy-wide column catalog.',
   'Apply the strategy criteria to those values. Keep requiredMetrics limited to the screener market metrics. Use only the current turn’s Pine values.',
+].join(' ');
+
+const scaleInInstructions = [
+  'Check existing positions for exits first. Recommend increase only when entriesAllowed is true, the position has scaleIn, and a fresh signal meets all entry criteria for its symbol and current direction. Cite the same requiredMetrics as for open.',
+  'Use open only when openingsAllowed is true and the target side is unoccupied. Never use open to increase an existing position.',
+  'config.limits.scaleIn specifies the allowed number, size and timing of increases. exposure shows the reserved and remaining notional in USDT. Keep the original entry time, setup and stop. Never specify a quantity for an increase.',
 ].join(' ');
 
 const restingInstructions = [
@@ -68,6 +75,31 @@ function freshAccount(account, environment, accountAsOfMs, nowMs) {
 
 function readyExitAccount(account, environment, accountAsOfMs, nowMs) {
   return account?.ready === true && Array.isArray(account.positions) && freshAccount(account, environment, accountAsOfMs, nowMs);
+}
+
+function eligibleIncreases({ account, accountAsOfMs, nowMs, agentId, config, revision, manualScopes, countertrend }) {
+  if (!readyExitAccount(account, config.environment, accountAsOfMs, nowMs) ||
+      !Array.isArray(manualScopes) || !Array.isArray(account.orders)) return [];
+  return account.positions.filter((row) => row?.ownerAgentId === agentId && canIncrease(row, config, revision, nowMs) &&
+    !manualScopes.some((scope) => sameScope(scope, row)) &&
+    account.positions.filter((other) => sameScope(other, row)).length === 1 &&
+    !account.orders.some((order) => order?.open !== false && sameScope(order, row)) &&
+    (!countertrend || canIncreaseCountertrend(row, nowMs, countertrend)));
+}
+
+function projectScaleIn(sample, candidates, policy, exposure) {
+  sample.input.config.limits.scaleIn = policy;
+  if (isDecimal(exposure?.reservedNotionalUsdt) && isDecimal(exposure?.remainingNotionalUsdt)) {
+    const { reservedNotionalUsdt, remainingNotionalUsdt } = exposure;
+    sample.input.exposure = { reservedNotionalUsdt, remainingNotionalUsdt };
+  }
+  for (const [index, position] of sample.evidence.positions.entries()) {
+    const candidate = candidates.find((row) => sameScope(row, position));
+    if (!candidate) continue;
+    const { adds, revision, lastFillAtMs, firstEntryPrice } = candidate.scaleIn;
+    position.scaleIn = { adds, revision, lastFillAtMs, firstEntryPrice };
+    sample.input.positions[index].scaleIn = { ...position.scaleIn };
+  }
 }
 
 function projectWorkingOrders({ account, environment, accountAsOfMs, nowMs, agentId, manualScopes }) {
@@ -147,7 +179,7 @@ export function createAdapter({ agentId } = {}, {
     : countertrendPrepared ? countertrendDecisionInstructions : decisionInstructions;
   const shutdown = new AbortController();
   const prepared = new WeakMap();
-  let latestRevision, pending, model, modelWithPine, modelWithRestingLimits, modelChange, closing, lastCountertrendExit;
+  let latestRevision, pending, model, modelWithPine, modelWithRestingLimits, modelWithScaleIn, modelChange, closing, lastCountertrendExit;
   let scanOffset = 0;
   let modelConnectionLost = false;
   let reportModelRecovery = false;
@@ -165,9 +197,10 @@ export function createAdapter({ agentId } = {}, {
     catch { return undefined; }
   }
 
-  async function getModel(withPine, withRestingLimits, signal) {
+  async function getModel(withPine, withRestingLimits, withScaleIn, signal) {
     const disconnected = modelConnectionLost || model?.disconnected === true;
-    if (model && modelWithPine === withPine && modelWithRestingLimits === withRestingLimits && !disconnected) return model;
+    if (model && modelWithPine === withPine && modelWithRestingLimits === withRestingLimits &&
+        modelWithScaleIn === withScaleIn && !disconnected) return model;
     if (disconnected) reportModelRecovery = true;
     const previous = model;
     model = undefined;
@@ -175,9 +208,10 @@ export function createAdapter({ agentId } = {}, {
     modelChange = (async () => {
       await previous?.close();
       if (signal.aborted) return undefined;
-      const instructions = [baseInstructions, liveInstructions, ...(withRestingLimits ? [restingInstructions] : [])].join(' ');
+      const instructions = [baseInstructions, liveInstructions, ...(withScaleIn ? [scaleInInstructions] : []),
+        ...(withRestingLimits ? [restingInstructions] : [])].join(' ');
       const created = await createModel({ instructions,
-        outputSchema: withRestingLimits ? restingDecisionOutputSchema : decisionOutputSchema,
+        outputSchema: liveDecisionSchema(withRestingLimits, withScaleIn),
         ...(withMarketTools && { tools: cozyMarketTools }),
         ...(onUsage && { onUsage }) });
       if (!created || typeof created.decide !== 'function' || typeof created.close !== 'function') return undefined;
@@ -188,6 +222,7 @@ export function createAdapter({ agentId } = {}, {
       model = created;
       modelWithPine = withPine;
       modelWithRestingLimits = withRestingLimits;
+      modelWithScaleIn = withScaleIn;
       return created;
     })();
     try { return await modelChange; }
@@ -213,7 +248,7 @@ export function createAdapter({ agentId } = {}, {
 
   async function refreshF7Entry(decision) {
     const original = verifyProposal(decision);
-    if (!original?.f7 || decision.action !== 'open') return false;
+    if (!original?.f7 || !isEntryAction(decision.action)) return false;
     const { f7, signal } = original;
     f7.receipt = undefined;
     const { screener: name, symbol, direction } = decision;
@@ -231,8 +266,7 @@ export function createAdapter({ agentId } = {}, {
     return true;
   }
 
-  function planAccountExit({ context, account, accountAsOfMs, manualScopes, policy, signal, at }) {
-    if (!Array.isArray(manualScopes) || !readyExitAccount(account, context.config.environment, accountAsOfMs, at)) return;
+  function countertrendExits(account, accountAsOfMs, manualScopes, policy) {
     const candidates = [];
     for (const row of account.positions) {
       if (row?.ownerAgentId !== agentId || !symbolPattern.test(row.symbol) || ![0, 1, 2].includes(row.positionIdx) ||
@@ -240,6 +274,12 @@ export function createAdapter({ agentId } = {}, {
       const result = countertrendExit(row, accountAsOfMs, policy);
       if (result) candidates.push({ row, result });
     }
+    return candidates;
+  }
+
+  function planAccountExit({ context, account, accountAsOfMs, manualScopes, policy, signal, at }) {
+    if (!Array.isArray(manualScopes) || !readyExitAccount(account, context.config.environment, accountAsOfMs, at)) return;
+    const candidates = countertrendExits(account, accountAsOfMs, manualScopes, policy);
     const adverse = candidates.filter(({ result }) => result.kind === 'adverseMove');
     const eligible = adverse.length ? adverse : candidates;
     if (!eligible.length) return;
@@ -262,7 +302,8 @@ export function createAdapter({ agentId } = {}, {
     ...(strategyPreparation?.countertrendExit && { accountRuleExits: true }),
     ...(strategyPreparation?.countertrendEntry && { refreshF7Entry }),
     sample({ context, account, nowMs = now() } = {}) { return Boolean(build({ context, account, nowMs })?.input); },
-    async decide({ purpose = 'live', context, account, accountAsOfMs, manualScopes = [], entriesAllowed, signal, onModelStart, onModelUsage } = {}) {
+    async decide({ purpose = 'live', context, account, accountAsOfMs, manualScopes = [], entriesAllowed,
+      openingsAllowed = entriesAllowed, exposure, signal, onModelStart, onModelUsage } = {}) {
       if (shutdown.signal.aborted || signal?.aborted || purpose !== 'live') return skipped;
       const at = now();
       const withRestingLimits = allowsRestingLimits(context?.config);
@@ -282,6 +323,10 @@ export function createAdapter({ agentId } = {}, {
         const exit = planAccountExit({ context, account, accountAsOfMs, manualScopes, policy: countertrend, signal, at });
         if (exit) return exit;
       }
+      const scaleIn = strategyPreparation?.strategyState ? undefined : readScaleIn(context.config);
+      const scaleContext = { agentId, config: context.config, revision, manualScopes, countertrend };
+      const candidates = scaleIn && entriesAllowed === true
+        ? eligibleIncreases({ ...scaleContext, account, accountAsOfMs, nowMs: at }) : [];
       const pair = readCountertrendEntry(strategyPreparation, context.config);
       if (!sample?.input && !pair) return noEvidence;
       if (pair && !entriesAllowed && !workingOrders?.length) return entryBlocked;
@@ -305,7 +350,10 @@ export function createAdapter({ agentId } = {}, {
         if (pair) {
           const occupied = new Set((account?.positions ?? [])
             .filter(({ size }) => size !== 0 && !/^0+(?:\.0+)?$/u.test(size)).map(({ symbol }) => symbol));
-          scan = entriesAllowed === true ? await scanF7Candidates({ context, occupied, now, agentId, signal: turnSignal,
+          const eligible = (symbol, side, price) => occupied.has(symbol)
+            ? candidates.some((row) => row.symbol === symbol && row.side === side && insideCountertrendStop(row, price))
+            : openingsAllowed === true;
+          scan = entriesAllowed === true ? await scanF7Candidates({ context, eligible, now, agentId, signal: turnSignal,
             minEntryDeviationPct: countertrend.minEntryDeviationPct, readPine, pair, maxAgeMs: maxPineValueAgeMs,
             isColumnCurrent, offset: scanOffset }) : { candidates: new Map(), coverage: new Map(), nextOffset: 0 };
           if (turnSignal.aborted) return undefined;
@@ -319,15 +367,17 @@ export function createAdapter({ agentId } = {}, {
             if (!screener.pineScan?.complete) screener.coverage.candidatesComplete = false;
           }
         }
+        if (scaleIn) projectScaleIn(sample, candidates, scaleIn, exposure);
         evidence = { ...sample.evidence, allowReversal: Boolean(reversalEntryCriteria) };
         allowEntry = entriesAllowed === true && sample.evidence.samples.size > 0;
         // The projection carries verified scope and order references without account credentials or arbitrary state.
-        const fullInput = { ...sample.input, entriesAllowed: allowEntry, ...(reversalEntryCriteria && { reversalEntryCriteria }) };
+        const fullInput = { ...sample.input, entriesAllowed: allowEntry,
+          ...(scaleIn && { openingsAllowed: allowEntry && openingsAllowed === true }), ...(reversalEntryCriteria && { reversalEntryCriteria }) };
         const modelInput = strategyPreparation ? compactPreparedDecision(fullInput, strategyPreparation) : fullInput;
         if (!modelInput) return { failure: preparationTooLarge };
         let receipt, confirmed;
         if (withPine && sample.evidence.samples.size) {
-          const pineInput = { ...modelInput, watchlist: modelInput.positions };
+          const pineInput = { ...modelInput, watchlist: pair && scaleIn ? [] : modelInput.positions };
           const collected = await collectLocalPine(pineInput, { agentId, signal: turnSignal,
             readPine: pair ? (request, options) => readPine(request, { ...options, waitForCompletion: true }) : readPine,
           });
@@ -351,6 +401,7 @@ export function createAdapter({ agentId } = {}, {
           const hasPineCandidate = confirmed ? confirmed.size > 0 : modelInput.screeners.some(({ name, rows }) =>
             rows.some(({ symbol }) => readyPineRow(modelInput.pine, name, symbol)));
           modelInput.entriesAllowed = allowEntry && hasPineCandidate;
+          if (scaleIn && !modelInput.entriesAllowed) modelInput.openingsAllowed = false;
         }
         if (strategyPreparation) {
           if (!modelInput.entriesAllowed && !modelInput.positions.length && !modelInput.workingOrders?.length) {
@@ -359,7 +410,7 @@ export function createAdapter({ agentId } = {}, {
           if (Buffer.byteLength(JSON.stringify(modelInput)) > maxPreparedInputBytes) return { failure: preparationTooLarge };
         }
         if (turnSignal.aborted) return undefined;
-        transport = await getModel(withPine, withRestingLimits, turnSignal);
+        transport = await getModel(withPine, withRestingLimits, Boolean(scaleIn), turnSignal);
         if (!transport || turnSignal.aborted) return undefined;
         if (onModelAttempt) {
           try { void Promise.resolve(onModelAttempt()).catch(() => undefined); }
@@ -393,7 +444,7 @@ export function createAdapter({ agentId } = {}, {
       if (turnSignal.aborted || latestRevision !== revision) return skipped;
       if (outcome?.failure) return outcome.failure;
       if (outcome?.raw === undefined) return noResponse;
-      if (outcome.raw?.action === 'open' && outcome.raw.setup === 'reversal' && !evidence.allowReversal) return reversalDisabled;
+      if (isEntryAction(outcome.raw?.action) && outcome.raw.setup === 'reversal' && !evidence.allowReversal) return reversalDisabled;
       const checked = validateDecision(outcome.raw, evidence);
       if (!checked) return invalid;
       if (countertrend && ['close', 'reduce'].includes(checked.action)) return countertrendNoExit;
@@ -401,21 +452,35 @@ export function createAdapter({ agentId } = {}, {
       if (strategyPreparation && checked.requiredMetrics.some((metric) => !strategyPreparation.metrics.includes(metric) && !disclosed?.has(metric))) {
         return preparationEvidenceMissing;
       }
-      if (checked.action === 'open' && !allowEntry) return entryBlocked;
-      if (countertrend && checked.action === 'open') {
+      const entry = isEntryAction(checked.action);
+      if ((entry && !allowEntry) || (checked.action === 'open' && openingsAllowed !== true)) return entryBlocked;
+      let increase;
+      if (checked.action === 'increase') {
+        const position = evidence.positions.find((p) => p.symbol === checked.symbol && p.direction === checked.direction);
+        const row = candidates.find((item) => sameScope(item, position));
+        if (!row) return entryBlocked;
+        if (countertrend) {
+          const price = evidence.samples.get(decisionScope(checked.screener, checked.symbol)).sample.metrics.current_price;
+          if (!canIncreaseCountertrend(row, outcome.decisionAtMs, countertrend) || !insideCountertrendStop(row, price) ||
+              (checked.limitOrder && !insideCountertrendStop(row, checked.limitOrder.price))) return entryBlocked;
+        }
+        checked.positionIdx = row.positionIdx;
+        increase = { ...scaleContext, accountAsOfMs, position: { ...row, scaleIn: { ...row.scaleIn } } };
+      }
+      if (countertrend && entry) {
         const deviation = readEntryPriceDeviation(checked, evidence);
         const signedMagnitude = checked.direction === 'long' ? -deviation : deviation;
         if (!Number.isFinite(deviation) || Math.abs(deviation) > 1_000_000 || signedMagnitude < countertrend.minEntryDeviationPct) {
           return entryDeviationUnavailable;
         }
-        checked.entryPriceDeltaPct = deviation;
+        if (checked.action === 'open') checked.entryPriceDeltaPct = deviation;
         if (!checked.requiredMetrics.includes('price_delta_per')) checked.requiredMetrics.push('price_delta_per');
       }
       let pine;
-      if (pair && checked.action === 'open' && !outcome.confirmed?.has(decisionScope(checked.screener, checked.symbol))) {
+      if (pair && entry && !outcome.confirmed?.has(decisionScope(checked.screener, checked.symbol))) {
         return pineUnavailable;
       }
-      if (checked.action === 'open' && withPine) {
+      if (entry && withPine) {
         const row = readyPineRow(outcome.pine, checked.screener, checked.symbol);
         if (!row) return pineUnavailable;
         pine = { ...row, receipt: outcome.receipt };
@@ -429,18 +494,31 @@ export function createAdapter({ agentId } = {}, {
         reportModelRecovery = false;
       }
       const result = freeze(checked);
-      if (['open', 'reduce', 'close'].includes(result.action)) prepared.set(result, {
-        revision, evidence, signal: turnSignal, decisionAtMs: outcome.decisionAtMs, pine,
-        ...(pair && result.action === 'open' && { f7: { pair, readPine, isColumnCurrent } }),
+      if (entry || ['reduce', 'close'].includes(result.action)) prepared.set(result, {
+        revision, evidence, signal: turnSignal, decisionAtMs: outcome.decisionAtMs, pine, increase,
+        ...(pair && entry && { f7: { pair, readPine, isColumnCurrent } }),
       });
       return result;
     },
-    revalidateDecision(decision, { onRejection, atDispatch = false } = {}) {
+    revalidateDecision(decision, { onRejection, atDispatch = false, account, accountAsOfMs } = {}) {
       const original = verifyProposal(decision, onRejection);
       if (!original || original.exit) return false;
-      const checkAtMs = original.f7 ? now() : original.decisionAtMs;
+      const checkAtMs = original.f7 || (original.increase && atDispatch) ? now() : original.decisionAtMs;
       if (checkAtMs < original.decisionAtMs) return rejectEntryRecheck(onRejection, 'invalidTime');
-      const { entryPriceDeltaPct: _entryPriceDeltaPct, ...validatedDecision } = decision;
+      if (original.increase && (account !== undefined || atDispatch)) {
+        const { position, ...settings } = original.increase;
+        const row = eligibleIncreases({ ...settings, account, accountAsOfMs, nowMs: now() })
+          .find((item) => sameScope(item, decision));
+        if (!row || accountAsOfMs < settings.accountAsOfMs || row.side !== position.side || row.size !== position.size ||
+            row.entryPrice !== position.entryPrice || row.openedAtMs !== position.openedAtMs ||
+            row.entryPriceDeltaPct !== position.entryPriceDeltaPct || row.scaleIn.adds !== position.scaleIn.adds ||
+            row.scaleIn.tradeId !== position.scaleIn.tradeId || row.scaleIn.lastFillAtMs !== position.scaleIn.lastFillAtMs ||
+            row.scaleIn.firstEntryPrice !== position.scaleIn.firstEntryPrice)
+          return rejectEntryRecheck(onRejection, 'unverified', 'Состояние позиции или условия добора изменились.');
+        if (settings.countertrend && countertrendExits(account, accountAsOfMs, settings.manualScopes, settings.countertrend).length)
+          return rejectEntryRecheck(onRejection, 'unverified', 'До добора нужно закрыть другую позицию по условиям стратегии.');
+      }
+      const { entryPriceDeltaPct: _entryPriceDeltaPct, positionIdx: _positionIdx, ...validatedDecision } = decision;
       if (!recheckDecisionFreshness(validatedDecision, {
         initialEvidence: original.evidence, decisionAtMs: checkAtMs, onRejection,
       })) return false;
@@ -461,7 +539,8 @@ export function createAdapter({ agentId } = {}, {
       const [row] = matches;
       if (matches.length !== 1 || row.ownerAgentId !== agentId || row.side !== decision.exposedSide ||
           row.openedAtMs !== exit.position.openedAtMs || row.entryPrice !== exit.position.entryPrice ||
-          row.entryPriceDeltaPct !== exit.position.entryPriceDeltaPct || row.size !== exit.position.size) {
+          row.entryPriceDeltaPct !== exit.position.entryPriceDeltaPct || row.size !== exit.position.size ||
+          row.scaleIn?.firstEntryPrice !== exit.position.scaleIn?.firstEntryPrice) {
         return rejectEntryRecheck(onRejection, 'unverified', 'Состояние позиции изменилось до отправки заявки.');
       }
       const current = countertrendExit(row, accountAsOfMs, exit.policy);
