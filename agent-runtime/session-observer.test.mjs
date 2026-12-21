@@ -83,6 +83,9 @@ test('honors a market Retry-After while continuing independent heartbeats', asyn
   const { fetchImpl: base, heartbeats } = fixture();
   const attempts = [];
   const fetchImpl = async (input, init) => {
+    if (new URL(input).pathname.endsWith('/session-heartbeat')) {
+      return Response.json({ ...await (await base(input, init)).json(), supportsMarketRetry: true, ...plan(500) });
+    }
     if (new URL(input).pathname.endsWith('/session-context')) {
       attempts.push(Date.now());
       if (attempts.length === 1) return new Response(null, { status: 429, headers: { 'Retry-After': '3' } });
@@ -96,6 +99,7 @@ test('honors a market Retry-After while continuing independent heartbeats', asyn
   });
   assert.equal(result.observations, 1);
   assert.ok(attempts[1] - attempts[0] >= 3000);
+  assert.ok(heartbeats.some(({ marketRetryInMs }) => marketRetryInMs > 0 && marketRetryInMs <= 3250));
 });
 
 test('the account credential also authorizes an explicitly selected agent on scoped observation routes', async () => {

@@ -1052,12 +1052,17 @@ test('market quota backoff still runs account-only exit rules without another ma
   });
   enableRisk(wire);
   wire.rateLimitContext = true;
+  wire.overrideHeartbeat = (heartbeat) => ({ ...heartbeat, supportsMarketRetry: true });
   await sync(runtime);
   await runtime.superviseRisk();
   await runtime.cycle();
   await runtime.cycle();
   assert.equal(decisions, 2);
   assert.equal(wire.requests.filter((route) => route.startsWith('context')).length, 1);
+  let retry;
+  wire.onHeartbeat = (body) => { retry = body.marketRetryInMs; };
+  await runtime.heartbeat();
+  assert.ok(retry > 59000 && retry <= 60250);
   assert.equal(calls[0]?.action, 'close');
   assert.equal(calls[0]?.reduceOnly, true);
 });

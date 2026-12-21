@@ -7,7 +7,7 @@ import { uuid } from './state.mjs';
 import { collectDynamicsMarket, collectStrategyMarkets } from './decisions/dynamics-market.mjs';
 import { assessPositionRisk, readPositionRiskLimits } from './decisions/position-risk.mjs';
 import { readExecutionSettings } from './execution-settings.mjs';
-import { CozyRateLimitError, readCozyRateLimit, retryDelay } from './cozy-rate-limit.mjs';
+import { CozyRateLimitError, marketRetryReport, readCozyRateLimit, retryDelay } from './cozy-rate-limit.mjs';
 import { allowsRestingLimits, readLimitOrder, restingTimeInForce } from './limit-order.mjs';
 
 const HEARTBEAT_MS = 3_000;
@@ -498,6 +498,7 @@ export class AgentRuntime {
       ? prior.acknowledgement : undefined;
     const response = await this.#request('/heartbeat', {
       runId: this.#store.runId, acknowledgement: previousAck,
+      ...marketRetryReport(prior, this.#marketRetryUntil - sentAt),
       ...(prior?.strategyPineRequired === true && this.#adapter.strategyPine === true && { strategyPine: true }),
     }, this.#bundlingHeartbeat ? { 'X-Cozy-Heartbeat-Operations': '1' } : undefined);
     if (this.#closed || authority !== this.#controlAuthority) return;

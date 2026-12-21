@@ -37,3 +37,9 @@ export function rateLimitToolResult(error) {
 export function retryDelay(error, now = Date.now()) {
   return Math.max(0, error.retryAt - now) + Math.floor(Math.random() * 250);
 }
+
+// Old servers validate heartbeat bodies strictly. Report relative time to avoid clock skew.
+export function marketRetryReport(control, remainingMs) {
+  if (control?.supportsMarketRetry !== true || !(remainingMs > 0)) return {};
+  return { marketRetryInMs: Math.min(maximumDelay, Math.ceil(remainingMs)) };
+}

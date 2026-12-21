@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { marketScopes, readContextBody } from './agent-market-context.mjs';
 import { isCozyObservationToken, readCozyOrigin } from './cozy-credentials.mjs';
-import { CozyRateLimitError, readCozyRateLimit, retryDelay } from './cozy-rate-limit.mjs';
+import { CozyRateLimitError, marketRetryReport, readCozyRateLimit, retryDelay } from './cozy-rate-limit.mjs';
 import { attachLocalPine, collectLocalPine, collectStrategyPine, hasObservationPineSelection } from './local-pine-observation.mjs';
 import { freshRows } from './runtime.mjs';
 import { uuid } from './state.mjs';
@@ -205,7 +205,7 @@ async function readMarketSample(cozy, signal) {
     return { symbol, windows: detail?.revision === context.revision ? windowsForWatch(detail) : [] };
   }));
   return { context, screeners, watchlist, watched, startedAt, sampledAt: Date.now(),
-    nextRead: Math.max(nextRead ?? 0, retryAt ?? 0) || undefined, nextWrite };
+    nextRead: Math.max(nextRead ?? 0, retryAt ?? 0) || undefined, nextWrite, retryAt };
 }
 
 function dates(market, row) {
@@ -348,6 +348,7 @@ export async function runSessionObserver({
     const next = await cozy.request('session-heartbeat', signal, {
       runId,
       ...(!control && { startIfIdle: true }),
+      ...marketRetryReport(control, marketRetryAt - Date.now()),
       ...(control?.enabled && nextRead > 0 && Number.isFinite(nextRead) && { nextCheckAt: new Date(nextRead).toISOString() }),
     });
     if (!Number.isSafeInteger(next?.sessionLoop?.version) || !Number.isSafeInteger(next.revision) ||
@@ -510,6 +511,7 @@ export async function runSessionObserver({
           contextTask = sampleMarket(cozy, jobSignal).then((sample) => {
             if (!jobSignal.aborted) {
               nextRead = sample.nextRead ?? nextRead;
+              marketRetryAt = sample.retryAt ?? 0;
               latest = sample;
               recent = [...recent.slice(-3), sample];
             }
