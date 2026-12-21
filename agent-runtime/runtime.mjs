@@ -365,6 +365,7 @@ export class AgentRuntime {
 
   async #request(path, body, extraHeaders) {
     const route = path.split('?')[0];
+    const requestedAt = this.#now();
     if (route === '/context' && this.#now() < this.#marketRetryUntil) {
       throw new CozyRateLimitError('market', Date.now() + this.#marketRetryUntil - this.#now());
     }
@@ -379,7 +380,9 @@ export class AgentRuntime {
     if (response.status === 429) {
       const error = await readCozyRateLimit(response, route === '/context' ? 'market' : 'api');
       if (route === '/context') {
-        this.#marketRetryUntil = Math.max(this.#marketRetryUntil, this.#now() + retryDelay(error));
+        const scheduled = this.#adapter.liveDecisions ? this.#nextSample : this.#nextDecision;
+        const nextCheck = scheduled > requestedAt ? scheduled : requestedAt + this.#decisionInterval;
+        this.#marketRetryUntil = Math.max(this.#marketRetryUntil, nextCheck, this.#now() + retryDelay(error));
         this.#sample = undefined;
       }
       throw error;

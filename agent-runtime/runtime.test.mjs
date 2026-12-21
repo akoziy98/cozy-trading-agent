@@ -115,7 +115,7 @@ async function fixture(t, agentOptions = [[agentId, 'trade']]) {
     }
     if (route === 'context' || route?.startsWith('context?')) {
       if (state.rateLimitContext) {
-        response.writeHead(429, { 'Retry-After': '60' });
+        response.writeHead(429, { 'Retry-After': state.retryAfter ?? '60' });
         return response.end();
       }
       const { searchParams } = new URL(request.url, 'http://fixture');
@@ -178,6 +178,27 @@ async function sync(runtime) {
   await runtime.heartbeat();
   await runtime.poll();
 }
+
+test('a short market limit reports the scheduled retry and clears after the next sample', async (t) => {
+  const { start } = await fixture(t);
+  const { runtime, wire } = await start(agentId, { decide: () => ({ action: 'wait' }) });
+  wire.overrideHeartbeat = (heartbeat) => ({ ...heartbeat, supportsMarketRetry: true });
+  wire.rateLimitContext = true;
+  wire.retryAfter = '1';
+  await sync(runtime);
+  await runtime.cycle();
+  let retry;
+  wire.onHeartbeat = (body) => { retry = body.marketRetryInMs; };
+  wire.time += 3000;
+  await runtime.heartbeat();
+  assert.equal(retry, 7000);
+  wire.rateLimitContext = false;
+  wire.time += 7000;
+  await sync(runtime);
+  await runtime.cycle();
+  await runtime.heartbeat();
+  assert.equal(retry, undefined);
+});
 
 test('negotiates bundled operations with the header and falls back when the next server omits them', async (t) => {
   const { start } = await fixture(t);

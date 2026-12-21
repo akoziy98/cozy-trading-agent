@@ -79,6 +79,21 @@ test('reads the first page once and batches watched symbols when Cozy advertises
   assert.deepEqual(queries, [0, 20, 'watch:ETHUSDT,BNBUSDT']);
 });
 
+test('a short market limit reports the next scheduled check on a three-second heartbeat', async () => {
+  const { fetchImpl: base, heartbeats } = fixture();
+  const fetchImpl = async (input, init) => {
+    if (new URL(input).pathname.endsWith('/session-context')) {
+      return new Response(null, { status: 429, headers: { 'Retry-After': '1' } });
+    }
+    const heartbeat = await (await base(input, init)).json();
+    return Response.json({ ...heartbeat, supportsMarketRetry: true, ...plan(3000),
+      checkIntervalSeconds: 10, enabled: heartbeats.length === 1 });
+  };
+  await runSessionObserver({ origin, agentId, token, fetchImpl, observer: { decide: async () => waitDecision },
+    maxCycles: 1, signal: AbortSignal.timeout(6_000) });
+  assert.ok(heartbeats[1].marketRetryInMs > 5000 && heartbeats[1].marketRetryInMs <= 7100);
+});
+
 test('honors a market Retry-After while continuing independent heartbeats', async () => {
   const { fetchImpl: base, heartbeats } = fixture();
   const attempts = [];
@@ -496,6 +511,45 @@ function pagedPineMarket({ selection, readValue, marketTotal = 405, extendPage, 
     } finally { activeReads -= 1; }
   }, { isColumnCurrent: (result, column) => result.screeners[0].columns.includes(column) });
   return { writes, pages, batches, fetchImpl, readStrategyPine, maxActiveReads: () => maxActiveReads };
+}
+
+for (const pine of [false, true]) {
+  test(`six ten-second checks use ${pine ? '54 pages for 832 Pine candidates' : '18 selections for three screeners'}`, async (t) => {
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+    const calls = [];
+    const market = pagedPineMarket({
+      marketTotal: pine ? 832 : 1,
+      selection: (rule) => ({ pineFilters: [{ ...rule, min: 1 }] }),
+      readValue: (symbol) => symbol === 'PAIR831USDT' ? 1 : 0,
+      extendPage(data) {
+        data.watchlist = [];
+        data.config.checkIntervalSeconds = 10;
+        if (!pine) {
+          delete data.config.customIndicators;
+          data.config.screenerConfigs = ['A', 'B', 'C'].map((name) => ({ name, config: {} }));
+          data.markets = data.config.screenerConfigs.map(({ name }) => ({ name, market: data.market }));
+        }
+        calls.push({ time: Date.now(), cost: data.markets.length });
+        return Response.json(data);
+      },
+    });
+    const result = await runSessionObserver({
+      origin, agentId, token, maxCycles: 6, signal: AbortSignal.timeout(8_000),
+      observer: { decide: async () => waitDecision },
+      readStrategyPine: pine ? market.readStrategyPine : undefined,
+      fetchImpl: async (input, init) => {
+        const response = await market.fetchImpl(input, init);
+        if (!new URL(input).pathname.endsWith('/session-heartbeat')) return response;
+        return Response.json({ ...await response.json(), checkIntervalSeconds: 10 });
+      },
+      log: (message) => { if (message.includes(' recorded (')) t.mock.timers.tick(10_000); },
+    });
+    assert.equal(result.observations, 6);
+    assert.equal(calls.reduce((sum, { cost }) => sum + cost, 0), pine ? 54 : 18);
+    const times = [...new Set(calls.map(({ time }) => time))];
+    assert.deepEqual(times.map((time) => time - times[0]), [0, 10000, 20000, 30000, 40000, 50000]);
+    if (pine) assert.deepEqual(market.pages, Array.from({ length: 54 }, (_, i) => (i % 9) * 100));
+  });
 }
 
 test('Observation finds the only saved Pine filter match on page five before trimming model input', async () => {

@@ -510,16 +510,16 @@ export async function runSessionObserver({
           nextRead = now + interval();
           contextTask = sampleMarket(cozy, jobSignal).then((sample) => {
             if (!jobSignal.aborted) {
-              nextRead = sample.nextRead ?? nextRead;
-              marketRetryAt = sample.retryAt ?? 0;
+              nextRead = sample.retryAt ? Math.max(nextRead, sample.nextRead ?? 0, sample.retryAt) : sample.nextRead ?? nextRead;
+              marketRetryAt = sample.retryAt ? nextRead : 0;
               latest = sample;
               recent = [...recent.slice(-3), sample];
             }
           }).catch((error) => {
             if (jobSignal.aborted) return;
             if (error instanceof CozyRateLimitError) {
-              marketRetryAt = Date.now() + retryDelay(error);
-              nextRead = Math.max(nextRead, marketRetryAt);
+              marketRetryAt = Math.max(nextRead, Date.now() + retryDelay(error));
+              nextRead = marketRetryAt;
               latest = undefined;
               recent = [];
               return;
